@@ -6,7 +6,7 @@ license = {file = "LICENSE"}
 dependencies = ["accelerate >= 1.2.1", "diffusers >= 0.33.0", "peft >= 0.17.0", "ftfy", "gguf >= 0.17.1", "pyloudnorm"]
 
 [project.urls]
-Repository = "https://github.com/kijai/ComfyUI-WanVideoWrapper"
+Repository = "https://github.com/wuwukaka/ComfyUI-WanAnimatePlus"
 #  Used by Comfy Registry https://comfyregistry.org
 
 [tool.comfy]
