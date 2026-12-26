@@ -157,6 +157,26 @@ def _normalized_guidance_chain(pred_uncond, preds, scales,
     return result
 
 
+def _wananimate_pingpong_window(video: torch.Tensor, start: int, end: int, canvas_frames=None) -> torch.Tensor:
+    """Gather [start, end) from a ping-pong sequence in CTHW or BCTHW layout."""
+    stored_frames = video.shape[-3]
+    frames = stored_frames if canvas_frames is None else canvas_frames
+    if stored_frames == 0 or frames <= 0:
+        raise ValueError("WanAnimate loop input must contain at least one frame")
+    if frames == 1:
+        indices = [0] * (end - start)
+    else:
+        # Reflect global frame positions without duplicating either endpoint.
+        last = frames - 1
+        period = 2 * last
+        indices = [last - abs(i % period - last) for i in range(start, end)]
+    if stored_frames < frames:
+        # Reflect on the full timeline first, then map the implicit tail to the stored blank.
+        indices = [min(i, stored_frames - 1) for i in indices]
+    # Advanced indexing gives the window its own storage even on the source device.
+    return video[..., indices, :, :]
+
+
 class WanVideoSampler:
     @classmethod
     def INPUT_TYPES(s):
@@ -1499,6 +1519,21 @@ class WanVideoSampler:
         _momentum_buf_I  = MomentumBuffer(apg_momentum) if guidance_mode == "apg_chain" else None
         _momentum_buf_TI = MomentumBuffer(apg_momentum) if guidance_mode == "apg_chain" else None
 
+        # Motion features depend on the ordered face window, not the denoising step.
+        # Keep them local to this sample. Scheduled weights and full-model compilation
+        # must retain the original forward path.
+        face_windows = {}
+        cache_faces = (
+            (wananim_face_pixels is not None or (wananimate_loop and wananim_ref_masks is not None))
+            and not (everanimate_sampling or multitalk_sampling or batched_cfg or control_lora)
+            and guidance_mode in ("cfg", "apg")
+            and not transformer.lora_scheduling_enabled
+            and not model["auto_cpu_offload"]
+            and (not model["compile_args"] or model["compile_args"].get("compile_transformer_blocks_only", False))
+            and not torch.is_grad_enabled()
+            and os.getenv("WANANIMATEPLUS_DISABLE_FACE_CACHE") != "1"
+        )
+
         #region model pred
         def predict_with_cfg(z, cfg_scale, positive_embeds, negative_embeds, timestep, idx, image_cond=None, clip_fea=None,
                              control_latents=None, vace_data=None, unianim_data=None, audio_proj=None, control_camera_latents=None,
@@ -1836,6 +1871,18 @@ class WanVideoSampler:
                     else:
                         dual_control_in = dual_control_input
 
+                face_slot = None
+                if cache_faces and wananim_face_pixels is not None:
+                    # A sorted window ID would alias different orders at a wraparound.
+                    window_key = (
+                        tuple(context_window) if context_window is not None else None,
+                        wananim_num_anchor_latents, wananim_face_pixels.shape, wananim_face_pixels.dtype,
+                    )
+                    # Retain only the first eight distinct contexts. Loop windows are cleared after use.
+                    face_slot = face_windows.get(window_key)
+                    if face_slot is None and len(face_windows) < 8:
+                        face_slot = face_windows[window_key] = {}
+
                 base_params = {
                     'x': [z], # latent
                     'y': [image_cond_input] if image_cond_input is not None else None, # image cond
@@ -1882,7 +1929,7 @@ class WanVideoSampler:
                     "humo_audio": humo_audio, # humo audio input
                     "humo_audio_scale": humo_audio_scale if humo_audio is not None else 1,
                     "wananim_pose_latents": wananim_pose_latents.to(device) if wananim_pose_latents is not None else None, # WanAnimate pose latents
-                    "wananim_face_pixel_values": wananim_face_pixels.to(device, torch.float32) if wananim_face_pixels is not None else None, # WanAnimate face images
+                    "wananim_face_pixel_values": None,
                     "wananim_pose_strength": wananim_pose_strength,
                     "wananim_face_strength": wananim_face_strength,
                     "wananim_num_anchor_latents": wananim_num_anchor_latents,
@@ -1907,6 +1954,12 @@ class WanVideoSampler:
                     "rope_negative_offset": image_embeds.get("rope_negative_offset_frames", 0), # StoryMem rope negative offset
                     "num_memory_frames": story_mem_latents.shape[1] if story_mem_latents is not None else 0, # StoryMem memory frames
                 }
+
+                if wananim_face_pixels is not None:
+                    if face_slot is not None:
+                        base_params["wananim_motion_cache"] = (face_slot, "positive")
+                    if face_slot is None or "positive" not in face_slot:
+                        base_params["wananim_face_pixel_values"] = wananim_face_pixels.to(device, torch.float32)
 
                 fast_path_no_extra_conditions = (
                     base_params['y'] is None
@@ -2196,7 +2249,13 @@ class WanVideoSampler:
                         base_params["add_text_emb"] = qwenvl_embeds_neg.to(device) if qwenvl_embeds_neg is not None else None # QwenVL embeddings for Bindweave
                         base_params['y'] = [image_cond_neg.to(z)] if image_cond_neg is not None else base_params['y']
                         if wananim_face_pixels is not None:
-                            base_params['wananim_face_pixel_values'] = torch.zeros_like(wananim_face_pixels).to(device, torch.float32) - 1
+                            # The negative face stays negative even in auxiliary passes that reset is_uncond.
+                            if face_slot is not None:
+                                base_params["wananim_motion_cache"] = (face_slot, "negative")
+                            if face_slot is not None and "negative" in face_slot:
+                                base_params["wananim_face_pixel_values"] = None
+                            else:
+                                base_params["wananim_face_pixel_values"] = torch.zeros_like(wananim_face_pixels).to(device, torch.float32) - 1
                         if humo_audio_input_neg is not None:
                             base_params['humo_audio'] = humo_audio_input_neg
                         if neg_latent is not None:
@@ -3702,6 +3761,7 @@ class WanVideoSampler:
                 else:
                     chunk_data.pop("sam_latents", None)
 
+                ref_mask_prefix = chunk_data.pop("ref_mask_prefix", None)
                 ref_mask_latents = chunk_data.get("ref_mask_latents", None)
                 if ref_mask_latents is not None:
                     ref_latent = chunk_data.get("ref_latent_pos", chunk_data.get("ref_latent_neg", None))
@@ -3710,6 +3770,11 @@ class WanVideoSampler:
                     ref_mask_target = ref_mask_latents[:, ref_count:]
                     target_window = _slice_with_last_pad(ref_mask_target, chunk_latent_start, chunk_latent_frames, 1) if ref_mask_target.shape[1] > 0 else ref_mask_target
                     chunk_data["ref_mask_latents"] = torch.cat([ref_mask_prefix, target_window], dim=1)
+                elif ref_mask_prefix is not None:
+                    # The target portion is all zeros, so pad only the current window along T.
+                    chunk_data["ref_mask_latents"] = torch.nn.functional.pad(
+                        ref_mask_prefix, (0, 0, 0, 0, 0, chunk_latent_frames)
+                    )
                 return chunk_data
 
             def _build_chunk_uni3c_data(chunk_start, first_chunk):
@@ -3819,6 +3884,7 @@ class WanVideoSampler:
             try:
                 for chunk_idx in range(num_chunks):
                     chunk_start = chunk_idx * stride_frames
+                    has_next = chunk_idx + 1 < num_chunks
                     chunk_seed = int.from_bytes(os.urandom(8), "little")
                     chunk_seeds.append(chunk_seed)
                     chunk_generator = torch.Generator(device=torch.device("cpu"))
@@ -4011,6 +4077,7 @@ class WanVideoSampler:
                     _maybe_offload_loop_vae()
                     _loop_cache_log("vae offload after decode", time.perf_counter() - vae_offload_start, chunk_idx)
                     output_slice_start = time.perf_counter()
+                    remaining_cache_frames = loop_cache_frame_limit - cached_loop_frame_count
                     if chunk_video.shape[1] > chunk_frames:
                         chunk_video = chunk_video[:, :chunk_frames]
 
@@ -4020,6 +4087,9 @@ class WanVideoSampler:
                     else:
                         output_chunk = chunk_video[:, prev_frame_count:].contiguous()
                     del chunk_video
+                    # Trim on CPU after VAE offload. Auto-drift still needs the full window.
+                    if not has_next and scail2_transition_colormatch != "auto_drift":
+                        output_chunk = output_chunk[:, :max(0, remaining_cache_frames)]
                     _loop_cache_log(
                         "output slice",
                         time.perf_counter() - output_slice_start,
@@ -4056,20 +4126,14 @@ class WanVideoSampler:
                                     extra=f"method={scail2_transition_colormatch}",
                                 )
 
-                        ref_update_start = time.perf_counter()
-                        last_matched_ref_frame = (
-                            output_chunk[:, -1:]
-                            .float()
-                            .clamp(-1.0, 1.0)
-                            .permute(1, 2, 3, 0)
-                            .add(1.0)
-                            .div(2.0)
-                            .detach()
-                            .cpu()
-                        )
-                        last_auto_drift_ref_means = _auto_drift_tail_means(output_chunk)
-                        _loop_cache_log("last matched ref update", time.perf_counter() - ref_update_start, chunk_idx)
-                        remaining_cache_frames = loop_cache_frame_limit - cached_loop_frame_count
+                        if has_next and scail2_transition_colormatch == "auto_drift":
+                            last_auto_drift_ref_means = _auto_drift_tail_means(output_chunk)
+                        elif (has_next and scail2_transition_colormatch != "disabled"
+                              and scail2_loop_colormatch_reference == "previous_matched_frame"):
+                            last_matched_ref_frame = (
+                                output_chunk[:, -1:].float().clamp(-1.0, 1.0)
+                                .permute(1, 2, 3, 0).add(1.0).div(2.0).detach().cpu()
+                            )
                         if pending_loop_cache_entry is not None:
                             _resolve_loop_cache_entry(pending_loop_cache_entry)
                             pending_loop_cache_entry = None
@@ -4087,7 +4151,7 @@ class WanVideoSampler:
                                 pending_loop_cache_entry = cache_entry
 
                         anchor_frames = None
-                        if chunk_idx + 1 < num_chunks:
+                        if has_next:
                             anchor_frame_count = min(prev_frame_count, int(output_chunk.shape[1]))
                             if anchor_frame_count > 0:
                                 anchor_slice_start = time.perf_counter()
@@ -4929,18 +4993,18 @@ class WanVideoSampler:
                         refert_num = 1
 
                         real_clip_len = frame_window_size - refert_num
+                        if real_clip_len <= 0:
+                            raise ValueError("WanAnimate frame_window_size must exceed the one-frame loop handoff")
                         last_clip_num = (total_frames - refert_num) % real_clip_len
                         extra = 0 if last_clip_num == 0 else real_clip_len - last_clip_num
                         target_len = total_frames + extra
                         estimated_iterations = target_len // real_clip_len
-                        target_latent_len = (target_len - 1) // 4 + estimated_iterations
                         latent_window_size = (frame_window_size - 1) // 4 + 1
-
-                        from .utils import tensor_pingpong_pad
 
                         ref_latent = image_embeds.get("ref_latent", None)
                         ref_images = image_embeds.get("ref_image", None)
                         bg_images = image_embeds.get("bg_images", None)
+                        bg_canvas_frames = image_embeds.get("wananim_bg_canvas_frames")
                         pose_images = image_embeds.get("pose_images", None)
                         prefix_ctx = image_embeds.get("prefix_ctx", None)
                         prefix_T = image_embeds.get("prefix_T", 0)
@@ -4949,20 +5013,6 @@ class WanVideoSampler:
                         if current_ref_images is not None:
                             log.info(
                                 "WanAnimate: Detected manual start reference image, enabling continuous generation across windows.")
-                        face_images = face_images_in = None
-
-                        if wananim_face_pixels is not None:
-                            face_images = tensor_pingpong_pad(wananim_face_pixels, target_len)
-                            log.info(f"WanAnimate: Face input {wananim_face_pixels.shape} padded to shape {face_images.shape}")
-                        if wananim_ref_masks is not None:
-                            ref_masks_in = tensor_pingpong_pad(wananim_ref_masks, target_latent_len)
-                            log.info(f"WanAnimate: Ref masks {wananim_ref_masks.shape} padded to shape {ref_masks_in.shape}")
-                        if bg_images is not None:
-                            bg_images_in = tensor_pingpong_pad(bg_images, target_len)
-                            log.info(f"WanAnimate: BG images {bg_images.shape} padded to shape {bg_images.shape}")
-                        if pose_images is not None:
-                            pose_images_in = tensor_pingpong_pad(pose_images, target_len)
-                            log.info(f"WanAnimate: Pose images {pose_images.shape} padded to shape {pose_images_in.shape}")
 
                         # init variables
                         offloaded = False
@@ -5011,15 +5061,17 @@ class WanVideoSampler:
                                     offload_transformer(transformer, remove_lora=False)
                                     offloaded = True
                                 vae.to(device)
-                                if wananim_ref_masks is not None:
-                                    msk = ref_masks_in[:, start_latent:end_latent].to(device, dtype)
-                                else:
-                                    msk = torch.zeros(4, latent_window_size, lat_h, lat_w, device=device, dtype=dtype)
                                 if bg_images is not None:
-                                    bg_image_slice = bg_images_in[:, start:end].to(device)
+                                    bg_image_slice = _wananimate_pingpong_window(
+                                        bg_images, start, end, canvas_frames=bg_canvas_frames
+                                    ).to(device)
                                 else:
                                     bg_image_slice = torch.zeros(3, frame_window_size-refert_num, lat_h * 8, lat_w * 8, device=device, dtype=vae.dtype)
                                 if mask_reft_len == 0 and not has_transition:
+                                    if wananim_ref_masks is not None:
+                                        msk = _wananimate_pingpong_window(wananim_ref_masks, start_latent, end_latent).to(device, dtype)
+                                    else:
+                                        msk = torch.zeros(4, latent_window_size, lat_h, lat_w, device=device, dtype=dtype)
                                     temporal_ref_latents = vae.encode([bg_image_slice], device,tiled=tiled_vae)[0]
                                 else:
                                     # Build concatenated image
@@ -5036,8 +5088,9 @@ class WanVideoSampler:
                                     
                                     # 3. VAE encode the image part
                                     if len(concat_parts) > 0:
-                                        image_concat = torch.cat(concat_parts, dim=1)
-                                        temporal_ref_latents = vae.encode([image_concat.to(device, vae.dtype)], device, tiled=tiled_vae, pbar=False)[0]
+                                        bg_image_slice = torch.cat(concat_parts, dim=1)
+                                        del concat_parts
+                                        temporal_ref_latents = vae.encode([bg_image_slice.to(device, vae.dtype)], device, tiled=tiled_vae, pbar=False)[0]
                                     else:
                                         temporal_ref_latents = None
 
@@ -5081,33 +5134,37 @@ class WanVideoSampler:
                                     ref_part = prefix_ctx if prefix_ctx is not None else ref_latent
                                     temporal_ref_latents = torch.cat([msk, temporal_ref_latents], dim=0) # 4+C T H W
                                     image_cond_in = torch.cat([ref_part.to(device), temporal_ref_latents], dim=1) # 4+C T+trefs H W
-                                    del temporal_ref_latents, msk, bg_image_slice
                                 else:
                                     image_cond_in = torch.cat([torch.tile(torch.zeros_like(noise[:1]), [4, 1, 1, 1]), torch.zeros_like(noise)], dim=0).to(device)
+                                del temporal_ref_latents, msk, bg_image_slice
                             else:
                                 image_cond_in = torch.cat([torch.tile(torch.zeros_like(noise[:1]), [4, 1, 1, 1]), torch.zeros_like(noise)], dim=0).to(device)
 
                             pose_input_slice = None
                             if pose_images is not None:
                                 vae.to(device)
-                                pose_image_slice = pose_images_in[:, start:end].to(device)
+                                pose_image_slice = _wananimate_pingpong_window(pose_images, start, end).to(device)
                                 pose_input_slice = vae.encode([pose_image_slice], device,tiled=tiled_vae, pbar=False).to(dtype)
+                                del pose_image_slice
 
                             vae.to(offload_device)
 
+                            face_images_in = None
                             if wananim_face_pixels is None and wananim_ref_masks is not None:
                                 face_images_in = torch.zeros(1, 3, frame_window_size, 512, 512, device=device, dtype=torch.float32)
                             elif wananim_face_pixels is not None:
-                                face_images_in = face_images[:, :, start:end].to(device, torch.float32) if face_images is not None else None
+                                face_images_in = _wananimate_pingpong_window(wananim_face_pixels, start, end).to(device, torch.float32)
 
                             # ============ Prefix prepend for looping: copy first frame of current chunk ============
                             if loop_extra_prefix_latents > 0:
                                 if pose_input_slice is not None:
                                     first_pose = pose_input_slice[:, :, :1].repeat(1, 1, loop_extra_prefix_latents, 1, 1)
                                     pose_input_slice = torch.cat([first_pose, pose_input_slice], dim=2)
+                                    del first_pose
                                 if face_images_in is not None:
                                     first_face = face_images_in[:, :, :1].repeat(1, 1, loop_extra_prefix_latents * 4, 1, 1)
                                     face_images_in = torch.cat([first_face, face_images_in], dim=2)
+                                    del first_face
                             # ========================================================================================
 
                             if samples is not None:
@@ -5229,7 +5286,8 @@ class WanVideoSampler:
                                         mask = masks[i].to(device=latent.device, dtype=latent.dtype)
                                         latent = image_latent * mask + latent * (1.0 - mask)
 
-                            del noise
+                            face_windows.clear()
+                            del noise, face_images_in, pose_input_slice
                             if offload:
                                 offload_transformer(transformer, remove_lora=False)
                                 offloaded = True
@@ -5441,6 +5499,7 @@ class WanVideoSampler:
                 log.error(f"Error during sampling: {e}")
                 raise
             finally:
+                face_windows.clear()
                 if force_offload and not model["auto_cpu_offload"]:
                     offload_transformer(transformer)
 
@@ -6105,16 +6164,15 @@ class WanAnimatePlusSCAIL2FlowSampler:
         reader = attach_pose_reader(runtime) if is_animate2 else None
         previous_frames = None
         output_chunks = []
+        output_frames = 0
         chunk_seeds = []
+        method = "disabled" if is_animate2 else runtime.get("transition_colormatch", "disabled")
         transition_match_ref = runtime.get("transition_match_ref", None)
         transition_raw_last_frame = runtime.get("transition_raw_last_frame", None)
         last_matched_ref_frame = transition_raw_last_frame
         last_auto_drift_means = runtime.get("transition_raw_tail_means", None)
 
         def _select_loop_colormatch_ref(chunk_idx, last_ref_frame):
-            method = runtime.get("transition_colormatch", "disabled")
-            if method in ("disabled", "auto_drift"):
-                return None
             has_transition = runtime.get("transition_video", None) is not None
             loop_ref = runtime.get("loop_colormatch_reference", "previous_matched_frame")
             if chunk_idx == 0:
@@ -6181,11 +6239,13 @@ class WanAnimatePlusSCAIL2FlowSampler:
                     callback=chunk_callback,
                     callback_total=steps,
                 )
+                del chunk_positive, chunk_negative, chunk_latent, chunk_callback
 
                 if is_animate2:
                     decoded = trim_and_decode_animate2(vae, sampled, runtime)
                 else:
                     decoded = decode_latent_to_images(vae, sampled, tiled_vae=runtime.get("tiled_vae", False))
+                del sampled
                 decoded = decoded[:chunk_frames]
                 if chunk_idx == 0 and canvas_expansion_px > 0:
                     output_chunk = decoded[canvas_expansion_px:]
@@ -6193,31 +6253,45 @@ class WanAnimatePlusSCAIL2FlowSampler:
                     output_chunk = decoded[prev_count:]
                 else:
                     output_chunk = decoded
+                del decoded
 
-                if not is_animate2:
-                    method = runtime.get("transition_colormatch", "disabled")
-                    if method != "disabled":
-                        if method == "auto_drift":
-                            output_chunk = auto_drift_frames(output_chunk, last_auto_drift_means, chunk_idx, num_chunks)
-                        else:
-                            ref_frames = _select_loop_colormatch_ref(chunk_idx, last_matched_ref_frame)
-                            output_chunk = color_match_frames(output_chunk, ref_frames, method)
+                has_next = chunk_idx + 1 < num_chunks
+                # Keep the full window for auto_drift's head statistics, even for a one-frame remainder.
+                if method == "auto_drift":
+                    output_chunk = auto_drift_frames(output_chunk, last_auto_drift_means, chunk_idx, num_chunks)
+                if not has_next:
+                    output_chunk = output_chunk[:max(0, requested_output_frames - output_frames)]
+                if method not in ("disabled", "auto_drift"):
+                    output_chunk = color_match_frames(
+                        output_chunk, _select_loop_colormatch_ref(chunk_idx, last_matched_ref_frame), method
+                    )
 
                 output_chunks.append(output_chunk.detach().cpu())
-                previous_frames = take_tail_with_front_pad(output_chunk.detach().cpu(), prev_count)
-                last_matched_ref_frame = previous_frames[-1:, :, :, :3]
-                last_auto_drift_means = auto_drift_tail_means(output_chunk)
-                if reader is not None:
+                output_frames += output_chunk.shape[0]
+                if has_next:
+                    previous_frames = take_tail_with_front_pad(output_chunks[-1], prev_count)
+                    if method == "auto_drift":
+                        last_auto_drift_means = auto_drift_tail_means(output_chunk)
+                    elif method != "disabled":
+                        last_matched_ref_frame = previous_frames[-1:, :, :, :3]
+                del output_chunk
+
+                # The runtime still owns a plain pose tensor. Trimming it would clone every remaining suffix.
+                if reader is not None and reader.sequence:
                     next_keep = min(total_frames, chunk_start + stride)
                     reader.trim_before(next_keep, log)
         finally:
             if is_animate2:
                 cleanup_animate2_loop_inputs(runtime, log)
 
-        video = torch.cat(output_chunks, dim=0)[:requested_output_frames].clamp(0.0, 1.0)
+        del previous_frames, last_matched_ref_frame
+        # Only normalize the fresh concatenation in place, never the decoded frames used for handoff.
+        video = torch.cat(output_chunks, dim=0)[:requested_output_frames]
+        output_chunks.clear()
+        video.clamp_(0.0, 1.0).mul_(2.0).sub_(1.0)
         log.info(f"WanAnimatePlus {label} chunk seeds: {chunk_seeds}")
         out = {
-            "video": video.mul(2.0).sub(1.0),
+            "video": video,
             "output_frame_count": requested_output_frames,
         }
         if is_animate2:

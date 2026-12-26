@@ -1474,6 +1474,7 @@ class WanVideoAnimateEmbeds:
                 resized_bg_images = bg_images.permute(3, 0, 1, 2) # C, T, H, W
             resized_bg_images = (resized_bg_images[:3] * 2 - 1)
 
+        loop_canvas_frames = None
         actual_prefix_px = 0
         prefix_pixel_data = None  # holds [C, actual_prefix_px, H, W] normalized pixel data for reuse
         if legacy_prefix_active:
@@ -1538,9 +1539,14 @@ class WanVideoAnimateEmbeds:
         elif bg_images is not None:
             resized_bg_images = resized_bg_images.to(offload_device, dtype=vae.dtype)
         elif transition_video is not None or prefix_frames is not None:
-            # Looping mode: create canvas (transition and/or prefix handled separately via prefix_ctx)
-            bg_frame_count = num_frames if wananim_single_frame_prefix else num_frames - num_refs
-            resized_bg_images = torch.zeros(3, bg_frame_count, H, W, device=offload_device, dtype=vae.dtype)
+            # Only the transition has pixels. Store through its end plus one blank frame
+            # for the entire zero tail, keeping the original length for ping-pong indexing.
+            loop_canvas_frames = num_frames if wananim_single_frame_prefix else num_frames - num_refs
+            content_end = 0
+            if transition_video is not None:
+                content_end = prefix_transition_end if legacy_prefix_active else 21
+            stored_frames = min(loop_canvas_frames, content_end + 1)
+            resized_bg_images = torch.zeros(3, stored_frames, H, W, device=offload_device, dtype=vae.dtype)
             if transition_video is not None:
                 tv = transition_video  # [B, H, W, C]
                 b_tv = tv.shape[0]
@@ -1774,6 +1780,8 @@ class WanVideoAnimateEmbeds:
             "pose_strength": pose_strength,
             "face_strength": face_strength,
         }
+        if loop_canvas_frames is not None:
+            image_embeds["wananim_bg_canvas_frames"] = loop_canvas_frames
         if wananim_single_frame_prefix:
             image_embeds.update({
                 "wananim_single_frame_prefix_encoding": True,
@@ -2467,12 +2475,16 @@ class WanAnimatePlusSCAIL2Embeds:
 
         if ref_masks and ref_mask_condition_used:
             ref_mask_prefix = torch.cat(ref_masks, dim=1)
-            zeros = torch.zeros(
-                28, target_latents, ref_mask_prefix.shape[-2], ref_mask_prefix.shape[-1],
-                device=offload_device, dtype=ref_mask_prefix.dtype,
-            )
-            scail_embeds["ref_mask_latents"] = torch.cat([ref_mask_prefix, zeros], dim=1)
-            log.info(f"SCAIL-2 reference mask latents shape: {scail_embeds['ref_mask_latents'].shape}")
+            if scail2_looping:
+                scail_embeds["ref_mask_prefix"] = ref_mask_prefix
+                log.info(f"SCAIL-2 reference mask prefix shape: {ref_mask_prefix.shape}")
+            else:
+                zeros = torch.zeros(
+                    28, target_latents, ref_mask_prefix.shape[-2], ref_mask_prefix.shape[-1],
+                    device=offload_device, dtype=ref_mask_prefix.dtype,
+                )
+                scail_embeds["ref_mask_latents"] = torch.cat([ref_mask_prefix, zeros], dim=1)
+                log.info(f"SCAIL-2 reference mask latents shape: {scail_embeds['ref_mask_latents'].shape}")
 
         if force_offload:
             vae.model.to(offload_device)

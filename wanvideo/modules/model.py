@@ -2762,13 +2762,16 @@ class WanModel(torch.nn.Module):
             freqs_ovi = rope_params(1024, d - 4 * (d // 6), freqs_scaling=0.19676).to(self.main_device)
             x_ovi = x_ovi.to(self.main_device, self.base_dtype)
 
-        # WanAnimate
-        motion_vec = None
-        if wananim_face_pixel_values is not None:
+        # WanAnimate. The sampler owns both branches and drops them at the window boundary.
+        face_slot, face_branch = kwargs.get("wananim_motion_cache", (None, None))
+        motion_vec = face_slot.get(face_branch) if face_slot is not None else None
+        if motion_vec is None and wananim_face_pixel_values is not None:
             motion_vec = self.wananimate_face_embedding(
                 wananim_face_pixel_values,
                 num_anchor_latents=wananim_num_anchor_latents,
             ).to(self.base_dtype)
+            if face_slot is not None:
+                face_slot[face_branch] = motion_vec
 
         if wananim_pose_latents is not None:
             x = self.wananimate_pose_embedding(
@@ -3766,8 +3769,12 @@ class WanModel(torch.nn.Module):
 
         seq_lens = torch.tensor([u.size(1) for u in x], dtype=torch.int32)
         assert seq_lens.max() <= seq_len, f"max seq len {seq_lens.max()} exceeds provided seq_len {seq_len}"
-        x = torch.cat([torch.cat([u, u.new_zeros(1, seq_len - u.size(1), u.size(2))], dim=1) for u in x])
-        x = x.to(self.base_dtype)
+        if len(x) == 1 and x[0].size(1) == seq_len:
+            # A single complete sequence needs neither padding nor a batch concatenation.
+            x = x[0].to(dtype=self.base_dtype, memory_format=torch.contiguous_format)
+        else:
+            x = torch.cat([torch.cat([u, u.new_zeros(1, seq_len - u.size(1), u.size(2))], dim=1) for u in x])
+            x = x.to(self.base_dtype)
 
         if freqs is None and "comfy" in self.rope_func:
             cache_key = (
