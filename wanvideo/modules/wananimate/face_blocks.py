@@ -72,11 +72,28 @@ class RMSNorm(nn.Module):
         if elementwise_affine:
             self.weight = nn.Parameter(torch.ones(dim, device=device, dtype=dtype))
 
-    def _norm(self, x):
-        return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
+    def _norm(self, x, *, reuse=False):
+        factor = torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
+        return x.mul_(factor) if reuse else x * factor
 
-    def forward(self, x):
-        output = self._norm(x.float()).type_as(x)
+    def forward(self, x, *, reuse_output=False):
+        value = x.float()
+        if (reuse_output and not torch.compiler.is_compiling() and not torch.is_grad_enabled()
+                and not torch.is_autocast_enabled() and type(self.eps) is float
+                and type(x) is torch.Tensor and x.is_cuda and x.ndim in (4, 5)
+                and x.dtype in (torch.float16, torch.bfloat16, torch.float32)
+                and type(value) is torch.Tensor and value.is_contiguous()):
+            weight = self._parameters.get("weight")
+            if (type(weight) is nn.Parameter and weight.device == x.device and weight.dtype == x.dtype
+                    and weight.shape == (x.shape[-1],) and weight.is_contiguous()):
+                # Only a dtype conversion gives us private storage. K shares its input with V.
+                value = self._norm(value, reuse=x.dtype != torch.float32)
+                value = value.type_as(x)
+                return value.mul_(weight)
+
+        value = self._norm(value)
+        output = value.type_as(x)
+        del value
         if hasattr(self, "weight"):
             output = output * self.weight
         return output
@@ -101,7 +118,7 @@ class FaceBlock(nn.Module):
         self.pre_norm_motion = nn.LayerNorm(feature_dim, elementwise_affine=False, eps=1e-6, device=device, dtype=dtype)
 
 
-    def forward(self, x, motion_vec, motion_mask=None):
+    def forward(self, x, motion_vec, motion_mask=None, *, reuse_norm=False):
         B, T, N, C = motion_vec.shape
 
         x_motion = self.pre_norm_motion(motion_vec)
@@ -114,8 +131,14 @@ class FaceBlock(nn.Module):
         k, v = rearrange(kv, "B L N (K H D) -> K B L N H D", K=2, H=self.num_heads)
         q = rearrange(q, "B S (H D) -> B S H D", H=self.num_heads)
 
-        q = self.q_norm(q).to(v)
-        k = self.k_norm(k).to(v)
+        if (reuse_norm and all(type(norm) is RMSNorm and "forward" not in vars(norm)
+                               and "_norm" not in vars(norm) and getattr(norm, "_compiled_call_impl", None) is None
+                               for norm in (self.q_norm, self.k_norm))):
+            q = self.q_norm(q, reuse_output=True).to(v)
+            k = self.k_norm(k, reuse_output=True).to(v)
+        else:
+            q = self.q_norm(q).to(v)
+            k = self.k_norm(k).to(v)
 
         k = rearrange(k, "B L N H D -> (B L) N H D")
         v = rearrange(v, "B L N H D -> (B L) N H D")

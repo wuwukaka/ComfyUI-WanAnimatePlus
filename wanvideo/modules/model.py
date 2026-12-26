@@ -446,21 +446,33 @@ class WanRMSNorm(nn.Module):
         self.eps = eps
         self.weight = nn.Parameter(torch.ones(dim))
 
-    def forward(self, x, num_chunks=1):
+    def forward(self, x, num_chunks=1, *, reuse_output=False):
         r"""
         Args:
             x(Tensor): Shape [B, L, C]
         """
-        use_chunked = num_chunks > 1
-        if use_chunked:
+        if reuse_output:
+            reuse_output = (
+                not torch.compiler.is_compiling() and torch.is_inference_mode_enabled()
+                and not torch.is_grad_enabled() and not torch.is_autocast_enabled()
+                and type(x) is torch.Tensor and x.is_cuda and x.ndim == 3 and x.is_contiguous()
+                and type(self.eps) is float and type(self.weight) is nn.Parameter
+                and x.dtype in (torch.float16, torch.bfloat16, torch.float32)
+                and x.dtype == self.weight.dtype and x.device == self.weight.device
+                and self.weight.shape == (x.size(-1),) and self.weight.is_contiguous()
+            )
+        if num_chunks > 1:
+            if reuse_output:
+                return self.forward_chunked(x, num_chunks, reuse_output=True)
             return self.forward_chunked(x, num_chunks)
-        else:
-            return self._norm(x.to(self.weight.dtype)) * self.weight
+        # _norm ends in an out-of-place product. Never write to the projection itself.
+        output = self._norm(x.to(self.weight.dtype))
+        return output.mul_(self.weight) if reuse_output else output * self.weight
 
     def _norm(self, x):
         return x * (torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + self.eps)).to(x.dtype)
 
-    def forward_chunked(self, x, num_chunks=4):
+    def forward_chunked(self, x, num_chunks=4, *, reuse_output=False):
         output = torch.empty_like(x)
         
         chunk_sizes = [x.shape[1] // num_chunks + (1 if i < x.shape[1] % num_chunks else 0) 
@@ -473,12 +485,27 @@ class WanRMSNorm(nn.Module):
             chunk = x[:, start_idx:end_idx, :]
             
             norm_factor = torch.rsqrt(chunk.pow(2).mean(dim=-1, keepdim=True) + self.eps)
-            output[:, start_idx:end_idx, :] = chunk * norm_factor.to(chunk.dtype) * self.weight
+            if reuse_output:
+                # Round the first product to the original chunk dtype before applying weight.
+                dst = output[:, start_idx:end_idx, :]
+                torch.mul(chunk, norm_factor.to(chunk.dtype), out=dst)
+                dst.mul_(self.weight)
+            else:
+                output[:, start_idx:end_idx, :] = chunk * norm_factor.to(chunk.dtype) * self.weight
 
             start_idx = end_idx
             
         return output
     
+
+def _qk_norm(norm, x, reuse, num_chunks=None):
+    # Preserve the call signature for fused, wrapped or replaced normalization layers.
+    if (reuse and type(norm) is WanRMSNorm and getattr(norm, "_compiled_call_impl", None) is None
+            and "forward" not in vars(norm) and "_norm" not in vars(norm) and "forward_chunked" not in vars(norm)):
+        return norm(x, num_chunks=1 if num_chunks is None else num_chunks, reuse_output=True)
+    return norm(x) if num_chunks is None else norm(x, num_chunks=num_chunks)
+
+
 class WanFusedRMSNorm(nn.RMSNorm):
     def forward(self, x, num_chunks=1):
         use_chunked = num_chunks > 1
@@ -574,7 +601,7 @@ class WanSelfAttention(nn.Module):
         v = self.v(x).view(b, s, n, d)
         return q, k, v
 
-    def _qkv_fn_with_rope(self, x, linear_layer, norm_layer, freqs, num_chunks=1, is_longcat=False):
+    def _qkv_fn_with_rope(self, x, linear_layer, norm_layer, freqs, num_chunks=1, is_longcat=False, *, reuse_norm=False):
         b, s, n, d = *x.shape[:2], self.num_heads, self.head_dim
 
         use_chunked = num_chunks > 1
@@ -589,7 +616,7 @@ class WanSelfAttention(nn.Module):
                     chunk = linear_layer(x_chunk).view(b, chunk_size, n, d)
                     chunk = norm_layer(chunk.float()).to(x.dtype)
                 else:
-                    chunk = norm_layer(linear_layer(x_chunk).to(norm_layer.weight.dtype)).to(x.dtype).view(b, chunk_size, n, d)
+                    chunk = _qk_norm(norm_layer, linear_layer(x_chunk).to(norm_layer.weight.dtype), reuse_norm).to(x.dtype).view(b, chunk_size, n, d)
 
                 freqs_chunk = freqs[:, start_idx:start_idx + chunk_size] if freqs.shape[1] > 1 else freqs
                 out[:, start_idx:start_idx + chunk_size] = apply_rope_comfy1(chunk, freqs_chunk)
@@ -601,7 +628,7 @@ class WanSelfAttention(nn.Module):
                 result = linear_layer(x).view(b, s, n, d)
                 result = norm_layer(result.float()).to(x.dtype)
             else:
-                result = norm_layer(linear_layer(x).to(norm_layer.weight.dtype)).to(x.dtype).view(b, s, n, d)
+                result = _qk_norm(norm_layer, linear_layer(x).to(norm_layer.weight.dtype), reuse_norm).to(x.dtype).view(b, s, n, d)
             return apply_rope_comfy1(result, freqs)
 
     def qkv_fn_q_with_rope(self, x, freqs, num_chunks=1, is_longcat=False):
@@ -621,7 +648,7 @@ class WanSelfAttention(nn.Module):
         v = (self.v(x) + self.v_loras(x)).view(b, s, n, d)
         return q, k, v
 
-    def forward(self, q, k, v, seq_lens, transformer_options={}, attention_mode_override=None, lynx_ref_feature=None, lynx_ref_scale=1.0, onetoall_ref=None, onetoall_ref_scale=1.0, frame_tokens=1536):
+    def forward(self, q, k, v, seq_lens, transformer_options={}, attention_mode_override=None, lynx_ref_feature=None, lynx_ref_scale=1.0, onetoall_ref=None, onetoall_ref_scale=1.0, frame_tokens=1536, *, project=True):
         r"""
         Args:
             x(Tensor): Shape [B, L, num_heads, C / num_heads]
@@ -644,8 +671,7 @@ class WanSelfAttention(nn.Module):
         if onetoall_ref is not None:
             x = x.add(onetoall_ref, alpha=onetoall_ref_scale)
 
-        # output
-        return self.o(x.flatten(2))
+        return self.o(x.flatten(2)) if project else x
 
     def forward_ip(self, q, k, v, q_ip, k_ip, v_ip, seq_lens, attention_mode_override=None):
         attention_mode = self.attention_mode
@@ -678,25 +704,36 @@ class WanSelfAttention(nn.Module):
         return x, x_ref_attn_map
 
 
-    def forward_split(self, q, k, v, seq_lens, grid_sizes, seq_chunks):
+    def forward_split(self, q, k, v, seq_lens, grid_sizes, seq_chunks, *, split_grid=None):
         # Split by frames if multiple prompts are provided
-        frames, height, width = grid_sizes[0]
+        frames, height, width = split_grid if split_grid is not None else grid_sizes[0]
         tokens_per_frame = height * width
 
-        seq_chunks_tensor = torch.tensor(seq_chunks, device=q.device, dtype=frames.dtype)
-        actual_chunks = torch.minimum(seq_chunks_tensor, frames)
-        base_frames_per_chunk = frames // actual_chunks
-        extra_frames = frames % actual_chunks
+        if split_grid is not None:
+            actual_chunks = min(seq_chunks, frames)
+            base_frames_per_chunk, extra_frames = divmod(frames, actual_chunks)
+            chunk_indices = range(actual_chunks)
+        else:
+            seq_chunks_tensor = torch.tensor(seq_chunks, device=q.device, dtype=frames.dtype)
+            actual_chunks = torch.minimum(seq_chunks_tensor, frames)
+            base_frames_per_chunk = frames // actual_chunks
+            extra_frames = frames % actual_chunks
 
-        chunk_indices = torch.arange(actual_chunks, device=q.device)
-        chunk_sizes = base_frames_per_chunk + (chunk_indices < extra_frames)
-        chunk_starts = torch.cumsum(torch.cat([torch.zeros(1, device=q.device, dtype=torch.long), chunk_sizes[:-1]]), dim=0)
-        chunk_ends = chunk_starts + chunk_sizes
+            chunk_indices = torch.arange(actual_chunks, device=q.device)
+            chunk_sizes = base_frames_per_chunk + (chunk_indices < extra_frames)
+            chunk_starts = torch.cumsum(torch.cat([torch.zeros(1, device=q.device, dtype=torch.long), chunk_sizes[:-1]]), dim=0)
+            chunk_ends = chunk_starts + chunk_sizes
 
         outputs = []
         for i in chunk_indices:
-            start_idx = chunk_starts[i] * tokens_per_frame
-            end_idx = chunk_ends[i] * tokens_per_frame
+            if split_grid is not None:
+                # The first extra_frames chunks each get one additional frame.
+                start_frame = i * base_frames_per_chunk + min(i, extra_frames)
+                start_idx = start_frame * tokens_per_frame
+                end_idx = (start_frame + base_frames_per_chunk + (i < extra_frames)) * tokens_per_frame
+            else:
+                start_idx = chunk_starts[i] * tokens_per_frame
+                end_idx = chunk_ends[i] * tokens_per_frame
 
             chunk_out = attention(
                 q[:, start_idx:end_idx, :, :],
@@ -708,6 +745,8 @@ class WanSelfAttention(nn.Module):
             )
             outputs.append(chunk_out)
         x = torch.cat(outputs, dim=1)
+        if split_grid is not None:
+            del outputs, chunk_out
 
         # output
         return self.o(x.flatten(2))
@@ -804,6 +843,7 @@ class WanT2VCrossAttention(WanSelfAttention):
                 adapter_proj=None, ip_scale=1.0, orig_seq_len=None, lynx_x_ip=None, lynx_ip_scale=1.0, longcat_num_cond_latents=None, **kwargs):
         b, n, d = x.size(0), self.num_heads, self.head_dim
         s = x.size(1)
+        reuse_qk = kwargs.get("reuse_qk", False)
         # compute query
         is_longcat = x.shape[-1] == 4096
 
@@ -813,7 +853,8 @@ class WanT2VCrossAttention(WanSelfAttention):
                 x = x[:, num_cond_latents_thw:]
             q = self.norm_q(self.q(x).view(b, -1, n, d))
         else:
-            q = self.norm_q(self.q(x).to(self.norm_q.weight.dtype),num_chunks=2 if rope_func == "comfy_chunked" else 1).to(x.dtype).view(b, -1, n, d)
+            q = _qk_norm(self.norm_q, self.q(x).to(self.norm_q.weight.dtype), reuse_qk,
+                         num_chunks=2 if rope_func == "comfy_chunked" else 1).to(x.dtype).view(b, -1, n, d)
 
         if nag_context is not None:
             x_positive, x_negative = self.nag_attention(b, n, d, q, context, nag_context)
@@ -824,7 +865,7 @@ class WanT2VCrossAttention(WanSelfAttention):
             if is_longcat:
                 k = self.norm_k(self.k(context).to(self.norm_k.weight.dtype).view(b, -1, n, d)).to(x.dtype)
             else:
-                k = self.norm_k(self.k(context).to(self.norm_k.weight.dtype)).to(x.dtype).view(b, -1, n, d)
+                k = _qk_norm(self.norm_k, self.k(context).to(self.norm_k.weight.dtype), reuse_qk).to(x.dtype).view(b, -1, n, d)
 
             v = self.v(context).view(b, -1, n, d)
 
@@ -911,7 +952,9 @@ class WanI2VCrossAttention(WanSelfAttention):
         b, n, d = x.size(0), self.num_heads, self.head_dim
 
         # compute query
-        q = self.norm_q(self.q(x).to(self.norm_q.weight.dtype),num_chunks=2 if rope_func == "comfy_chunked" else 1).view(b, -1, n, d).to(x.dtype)
+        reuse_qk = kwargs.get("reuse_qk", False)
+        q = _qk_norm(self.norm_q, self.q(x).to(self.norm_q.weight.dtype), reuse_qk,
+                     num_chunks=2 if rope_func == "comfy_chunked" else 1).view(b, -1, n, d).to(x.dtype)
 
         if nag_context is not None:
             x_positive, x_negative = self.nag_attention(b, n, d, q, context, nag_context)
@@ -919,14 +962,14 @@ class WanI2VCrossAttention(WanSelfAttention):
             del x_positive, x_negative
         else:
             # text attention
-            k = self.norm_k(self.k(context).to(self.norm_k.weight.dtype)).view(b, -1, n, d).to(x.dtype)
+            k = _qk_norm(self.norm_k, self.k(context).to(self.norm_k.weight.dtype), reuse_qk).view(b, -1, n, d).to(x.dtype)
             v = self.v(context).view(b, -1, n, d)
             x = attention(q, k, v, attention_mode=self.attention_mode, heads=self.num_heads).flatten(2)
             del k, v
 
         #img attention
         if clip_embed is not None:
-            k_img = self.norm_k_img(self.k_img(clip_embed).to(self.norm_k_img.weight.dtype)).view(b, -1, n, d).to(x.dtype)
+            k_img = _qk_norm(self.norm_k_img, self.k_img(clip_embed).to(self.norm_k_img.weight.dtype), reuse_qk).view(b, -1, n, d).to(x.dtype)
             v_img = self.v_img(clip_embed).view(b, -1, n, d)
             x.add_(attention(q, k_img, v_img, attention_mode=self.attention_mode, heads=self.num_heads).flatten(2))
             del k_img, v_img
@@ -1223,7 +1266,8 @@ class WanAttentionBlock(nn.Module):
         longcat_num_cond_latents=0, longcat_avatar_options=None, #longcat image cond amount
         x_onetoall_ref=None, onetoall_freqs=None, onetoall_ref=None, onetoall_ref_scale=1.0, #one-to-all
         e_tr=None, tr_num=0, tr_start=0, #token replacement
-        attention_mode_override=None, frame_tokens=None, transformer_options={}, scail2_grid=None, reuse_temporaries=False
+        attention_mode_override=None, frame_tokens=None, transformer_options={}, scail2_grid=None, reuse_temporaries=False,
+        split_grid=None
     ):
         r"""
         Args:
@@ -1331,6 +1375,18 @@ class WanAttentionBlock(nn.Module):
             del q_ref, k_ref, v_ref
 
         #RoPE and QKV computation
+        reuse_attention = (
+            reuse_temporaries and not torch.is_grad_enabled() and not torch.jit.is_tracing()
+            and not torch.cuda.is_current_stream_capturing()
+            and (self.rope_func == "comfy" or (self.rope_func == "comfy_chunked" and N % 2 == 0))
+            and type(self.self_attn) is WanSelfAttention and "forward" not in vars(self.self_attn)
+            and getattr(self.self_attn, "_compiled_call_impl", None) is None
+            and _plain_linear(self.self_attn.o) and self.kv_cache is None
+            and self.self_attn.ref_adapter is None and lynx_ref_feature is None
+            and onetoall_ref is None and inner_t is None and x_ip is None and x_ovi is None
+            and multitalk_audio_embedding is None and ref_target_masks is None
+            and self.attention_mode != "radial_sage_attention" and attention_mode_override != "radial_sage_attention"
+        )
         if inner_t is not None:
             #query, key, value
             q, k, v = self.self_attn.qkv_fn(input_x)
@@ -1355,8 +1411,14 @@ class WanAttentionBlock(nn.Module):
         else:
             if "comfy" in self.rope_func:
                 num_chunks = 2 if self.rope_func == "comfy_chunked" else 1
-                q = self.self_attn.qkv_fn_q_with_rope(input_x, freqs, num_chunks=num_chunks, is_longcat=is_longcat)
-                k = self.self_attn.qkv_fn_k_with_rope(input_x, freqs, num_chunks=num_chunks, is_longcat=is_longcat)
+                attn = self.self_attn
+                if (reuse_attention and "_qkv_fn_with_rope" not in vars(attn)
+                        and "qkv_fn_q_with_rope" not in vars(attn) and "qkv_fn_k_with_rope" not in vars(attn)):
+                    q = attn._qkv_fn_with_rope(input_x, attn.q, attn.norm_q, freqs, num_chunks, reuse_norm=True)
+                    k = attn._qkv_fn_with_rope(input_x, attn.k, attn.norm_k, freqs, num_chunks, reuse_norm=True)
+                else:
+                    q = attn.qkv_fn_q_with_rope(input_x, freqs, num_chunks=num_chunks, is_longcat=is_longcat)
+                    k = attn.qkv_fn_k_with_rope(input_x, freqs, num_chunks=num_chunks, is_longcat=is_longcat)
                 v = self.self_attn.qkv_fn_v(input_x)
             else:
                 q, k, v = self.self_attn.qkv_fn(input_x)
@@ -1393,8 +1455,15 @@ class WanAttentionBlock(nn.Module):
                       and inner_t is None
                       and x_ip is None  # Don't split when using IP-Adapter
                       )
+        project_after_release = False
         if split_attn and chunked_self_attention:
-            y = self.self_attn.forward_split(q, k, v, seq_lens, grid_sizes, seq_chunks)
+            if (reuse_attention and split_grid is not None and "forward_split" not in vars(self.self_attn)
+                    and type(seq_chunks) is int and seq_chunks > 0
+                    and type(q) is type(k) is type(v) is torch.Tensor
+                    and q.shape[:2] == k.shape[:2] == v.shape[:2] == (1, math.prod(split_grid))):
+                y = self.self_attn.forward_split(q, k, v, seq_lens, grid_sizes, seq_chunks, split_grid=split_grid)
+            else:
+                y = self.self_attn.forward_split(q, k, v, seq_lens, grid_sizes, seq_chunks)
         elif ref_target_masks is not None: #multi/infinite talk
             y, x_ref_attn_map = self.self_attn.forward_multitalk(q, k, v, seq_lens, grid_sizes, ref_target_masks)
         elif self.attention_mode == "radial_sage_attention" or attention_mode_override is not None and attention_mode_override == "radial_sage_attention":
@@ -1473,11 +1542,19 @@ class WanAttentionBlock(nn.Module):
 
                 # merge x_cond and x_noise
                 y = torch.cat([x_ref, x_cond, x_noise], dim=1).contiguous()
+        elif reuse_attention and type(q) is type(k) is type(v) is torch.Tensor:
+            # The caller owns Q/K/V until this point. Drop them before the output linear.
+            y = self.self_attn.forward(q, k, v, seq_lens, transformer_options=transformer_options,
+                                       attention_mode_override=attention_mode_override, frame_tokens=frame_tokens,
+                                       project=False)
+            project_after_release = True
         else:
             y = self.self_attn.forward(q, k, v, seq_lens, lynx_ref_feature=lynx_ref_feature, lynx_ref_scale=lynx_ref_scale,
                                        onetoall_ref=onetoall_ref, onetoall_ref_scale=onetoall_ref_scale, attention_mode_override=attention_mode_override, transformer_options=transformer_options, frame_tokens=frame_tokens)
 
         del q, k, v
+        if project_after_release:
+            y = self.self_attn.o(y.flatten(2))
 
         # FETA
         if enhance_enabled:
@@ -1543,10 +1620,14 @@ class WanAttentionBlock(nn.Module):
                 )
                 return x, x_ip, lynx_ref_feature, x_ovi
             else:
+                reuse_cross = (reuse_attention and type(self.cross_attn) in (WanT2VCrossAttention, WanI2VCrossAttention)
+                               and "forward" not in vars(self.cross_attn)
+                               and getattr(self.cross_attn, "_compiled_call_impl", None) is None)
                 x += self.cross_attn(self.norm3(x.to(self.norm3.weight.dtype)).to(input_dtype), context, grid_sizes, clip_embed=clip_embed, audio_proj=audio_proj, audio_scale=audio_scale,
                                     num_latent_frames=num_latent_frames, nag_params=nag_params, nag_context=nag_context,
                                     rope_func=self.rope_func, inner_t=inner_t, inner_c=inner_c, cross_freqs=cross_freqs,
-                                    adapter_proj=adapter_proj, ip_scale=ip_scale, orig_seq_len=original_seq_len, lynx_x_ip=lynx_x_ip, lynx_ip_scale=lynx_ip_scale, longcat_num_cond_latents=longcat_num_cond_latents).to(input_dtype)
+                                    adapter_proj=adapter_proj, ip_scale=ip_scale, orig_seq_len=original_seq_len, lynx_x_ip=lynx_x_ip, lynx_ip_scale=lynx_ip_scale, longcat_num_cond_latents=longcat_num_cond_latents,
+                                    **({"reuse_qk": True} if reuse_cross else {})).to(input_dtype)
                 # MultiTalk
                 if multitalk_audio_embedding is not None and not isinstance(self, VaceWanAttentionBlock):
 
@@ -1645,6 +1726,18 @@ class WanAttentionBlock(nn.Module):
             scail2_grid is not None and not torch.compiler.is_compiling() and not torch.is_grad_enabled()
             and 0 < num_segments <= scail2_grid[0] and math.prod(scail2_grid) <= x.size(1)
         )
+        view_segments = (
+            use_slices and reuse_temporaries and self.rope_func == "comfy"
+            and type(x) is torch.Tensor and x.is_cuda and not torch.jit.is_tracing()
+            and not torch.cuda.is_current_stream_capturing()
+            and type(self.norm3) is WanLayerNorm and "forward" not in vars(self.norm3)
+            and getattr(self.norm3, "_compiled_call_impl", None) is None
+            and x.size(0) == 1 and x.is_contiguous() and not x.is_neg()
+            and x.dtype in (torch.float16, torch.bfloat16, torch.float32)
+            and type(self.norm3.weight) is type(self.norm3.bias) is nn.Parameter
+            and x.dtype == self.norm3.weight.dtype == self.norm3.bias.dtype
+            and x.device == self.norm3.weight.device == self.norm3.bias.device
+        )
         frames, height, width = scail2_grid if use_slices else grid_sizes[0]
         tokens_per_frame = height * width
 
@@ -1679,10 +1772,14 @@ class WanAttentionBlock(nn.Module):
 
             # Get tensor segment
             if use_slices:
-                # Keep the input independent, as with the original advanced indexing.
-                x_segment = x[:, segment_indices, :].to(
-                    dtype=self.norm3.weight.dtype, copy=True, memory_format=torch.contiguous_format
-                )
+                x_segment = x[:, segment_indices, :]
+                if view_segments and x_segment.data_ptr() % 256 == 0:
+                    # Native LayerNorm only reads the slice. Match the packed batch stride.
+                    x_segment = x_segment.squeeze(0).unsqueeze(0)
+                else:
+                    x_segment = x_segment.to(
+                        dtype=self.norm3.weight.dtype, copy=True, memory_format=torch.contiguous_format
+                    )
             else:
                 x_segment = x[:, segment_indices, :].to(self.norm3.weight.dtype)
 
@@ -2469,7 +2566,13 @@ class WanModel(torch.nn.Module):
             from .wananimate.face_blocks import FaceBlock
             reuse = (type(fuser) is FaceBlock and "forward" not in vars(fuser)
                      and _plain_linear(fuser.linear2) and not _has_forward_hooks(fuser))
-        residual_out = fuser(x, motion_vec, motion_masks)
+        if (reuse and not torch.is_grad_enabled() and not torch.jit.is_tracing()
+                and not torch.cuda.is_current_stream_capturing()
+                and (block.rope_func == "comfy" or (block.rope_func == "comfy_chunked" and x.size(1) % 2 == 0))
+                and getattr(fuser, "_compiled_call_impl", None) is None):
+            residual_out = fuser(x, motion_vec, motion_masks, reuse_norm=True)
+        else:
+            residual_out = fuser(x, motion_vec, motion_masks)
         if (reuse and type(residual_out) is torch.Tensor and residual_out.is_contiguous()
                 and x.shape == residual_out.shape and x.dtype == residual_out.dtype and x.device == residual_out.device):
             return torch.add(x, residual_out, alpha=strength, out=residual_out)
@@ -3695,6 +3798,13 @@ class WanModel(torch.nn.Module):
             if self.pose_patch_embedding is not None and not torch.compiler.is_compiling() and all(
                     type(block) is WanAttentionBlock for block in self.blocks):
                 kwargs["reuse_temporaries"] = True
+                # Each of these reference paths rebuilds grid_sizes after patch embedding.
+                if (chunked_self_attention and type(original_grid_sizes) is list and len(original_grid_sizes) == 1
+                        and all(type(n) is int and n > 0 for n in original_grid_sizes[0])
+                        and attn_cond is None and (self.ref_conv is None or fun_ref is None)
+                        and end_ref_latent is None and all("forward" not in vars(block) for block in self.blocks)
+                        and not _has_forward_hooks(self)):
+                    kwargs["split_grid"] = original_grid_sizes[0]
 
             # lynx ref
             if lynx_ref_buffer is None and lynx_ref_feature_extractor:
