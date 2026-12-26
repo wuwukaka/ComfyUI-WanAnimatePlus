@@ -109,6 +109,7 @@ class FaceBlock(nn.Module):
 
         kv = self.linear1_kv(x_motion)
         q = self.linear1_q(x_feat)
+        del x_feat, x_motion
 
         k, v = rearrange(kv, "B L N (K H D) -> K B L N H D", K=2, H=self.num_heads)
         q = rearrange(q, "B S (H D) -> B S H D", H=self.num_heads)
@@ -121,9 +122,11 @@ class FaceBlock(nn.Module):
         q = rearrange(q, "B (L S) H D -> (B L) S H D", L=T)
 
         attn = attention(q, k, v)
+        del q, k, v, kv
         attn = attn.reshape(attn.shape[0], attn.shape[1], -1)
         attn = rearrange(attn, "(B L) S C -> B (L S) C", L=T)
         output = self.linear2(attn)
+        del attn
 
         if motion_mask is not None:
             output = output * rearrange(motion_mask, "B T H W -> B (T H W)").unsqueeze(-1)

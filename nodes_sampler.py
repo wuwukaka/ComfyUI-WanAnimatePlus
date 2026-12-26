@@ -1012,11 +1012,11 @@ class WanVideoSampler:
                 size=(noise.shape[1], noise.shape[2], noise.shape[3]),
                 mode="trilinear",
                 align_corners=False,
-            ).repeat(1, noise.shape[0], 1, 1, 1).to(device)
+            ).to(device).expand(-1, noise.shape[0], -1, -1, -1)
 
             base_noise = noise.to(device)
             original_image = freeze_latents.to(device)
-            freeze = scail_freeze_mask[0].to(base_noise)
+            freeze = scail_freeze_mask[0, :1].to(base_noise)
             noise = (original_image * freeze + base_noise * (1 - freeze)).detach()
             log.info(f"SCAIL-2 freeze_mask active: protecting {int((raw_freeze_mask > 0).any(dim=(1, 2)).sum().item())} latent frames")
 
@@ -1779,8 +1779,9 @@ class WanVideoSampler:
                 active_scail_data = scail_data_override if scail_data_override is not None else scail_data
                 scail_data_in = None
                 if active_scail_data is not None:
-                    ref_concat_mask = torch.zeros_like(z[:4])
-                    if scail_freeze_mask is not None:
+                    if scail_freeze_mask is None:
+                        ref_concat_mask = torch.zeros_like(z[:4])
+                    else:
                         if context_window is not None:
                             if scail_context_windowed:
                                 history_mask = _scail_window_dim1_to_like(
@@ -2203,6 +2204,12 @@ class WanVideoSampler:
                 base_params["simple_scail2"] = scail2_fast_path
                 if scail2_fast_path:
                     base_params["simple_t2v"] = False
+                    # The loader owns device placement for automatic offload and special quantized weights.
+                    base_params["scail2_reuse_prefetch"] = (
+                        not model["auto_cpu_offload"] and gguf_reader is None
+                        and not getattr(transformer, "comfy_quant_patched", False)
+                        and (not model["compile_args"] or model["compile_args"].get("compile_transformer_blocks_only", False))
+                    )
 
                 batch_size = 1
 
@@ -2599,7 +2606,8 @@ class WanVideoSampler:
             and not scail2_looping
         )
         if not multitalk_sampling and scail_freeze_mask is not None and not scail_context_freeze_direct_mask:
-            masks = scail_freeze_mask.repeat(len(timesteps), 1, 1, 1, 1).to(device) > 0.5
+            # The same hard mask applies to every step and latent channel.
+            masks = (scail_freeze_mask[:, :1] > 0.5).expand(len(timesteps), -1, -1, -1, -1)
         elif not multitalk_sampling and samples is not None and noise_mask is not None:
             thresholds = torch.arange(len(timesteps), dtype=original_image.dtype) / len(timesteps)
             thresholds = thresholds.reshape(-1, 1, 1, 1, 1).to(device)
@@ -3707,7 +3715,7 @@ class WanVideoSampler:
                 return {
                     "frozen_part": freeze_base["latents"] * latent_mask,
                     "inverse_mask": 1.0 - latent_mask,
-                    "scail_mask": scail_mask.unsqueeze(0).repeat(1, channels, 1, 1, 1).to(device),
+                    "scail_mask": scail_mask[None, None].expand(1, channels, -1, -1, -1),
                 }
 
             def _apply_local_freeze_state(latent_in, freeze_state):
@@ -3944,14 +3952,21 @@ class WanVideoSampler:
 
                     freeze_base = _make_local_freeze_base(local_freeze_latents, local_freeze_mask, latent)
                     full_freeze_state = _make_local_freeze_state(freeze_base, 1.0, latent.shape[0])
-                    phase1_freeze_state = (
-                        _make_local_freeze_state(freeze_base, scail2_two_phase_phase1_mask, latent.shape[0])
-                        if chunk_two_phase else None
-                    )
-                    phase2_freeze_state = (
-                        _make_local_freeze_state(freeze_base, scail2_two_phase_phase2_mask, latent.shape[0])
-                        if chunk_two_phase else None
-                    )
+                    phase1_freeze_state = phase2_freeze_state = None
+                    if chunk_two_phase:
+                        # All consumers read these states. Equal strengths share the same computation.
+                        phase1_freeze_state = (
+                            full_freeze_state if scail2_two_phase_phase1_mask == 1.0 else
+                            _make_local_freeze_state(freeze_base, scail2_two_phase_phase1_mask, latent.shape[0])
+                        )
+                        if scail2_two_phase_phase2_mask == 1.0:
+                            phase2_freeze_state = full_freeze_state
+                        elif scail2_two_phase_phase2_mask == scail2_two_phase_phase1_mask:
+                            phase2_freeze_state = phase1_freeze_state
+                        else:
+                            phase2_freeze_state = _make_local_freeze_state(
+                                freeze_base, scail2_two_phase_phase2_mask, latent.shape[0]
+                            )
                     if full_freeze_state is not None:
                         latent = _apply_local_freeze_state(latent, full_freeze_state).detach()
 
@@ -3980,7 +3995,11 @@ class WanVideoSampler:
                                 phase_freeze_state = full_freeze_state
                                 scail_freeze_mask = local_scail_freeze_mask
 
-                            timestep = torch.tensor([t]).to(device)
+                            # Keep a fresh timestep per step without reading a CUDA scalar on the host.
+                            if type(t) is torch.Tensor and t.is_cuda and t.ndim == 0 and t.dtype in (torch.int64, torch.float32):
+                                timestep = t.detach().reshape(1).to(device=device, copy=True)
+                            else:
+                                timestep = torch.tensor([t]).to(device)
                             latent_model_input = latent.to(device)
                             noise_pred, _, self.cache_state = predict_with_cfg(
                                 latent_model_input,
@@ -4016,6 +4035,7 @@ class WanVideoSampler:
                             step_iteration_count += 1
                             del noise_pred, latent_model_input, timestep
                     finally:
+                        phase_freeze_state = None
                         scail_freeze_mask = old_scail_freeze_mask
                         chunk_pbar.close()
                         self.cache_state = [None, None]
@@ -5439,7 +5459,7 @@ class WanVideoSampler:
                     # differential diffusion inpaint
                     if scail_context_freeze_direct_mask:
                         image_latent = original_image.to(device)
-                        mask = (scail_freeze_mask[0] > 0.5).to(device=latent.device, dtype=latent.dtype)
+                        mask = (scail_freeze_mask[0, :1] > 0.5).to(device=latent.device, dtype=latent.dtype)
                         latent = image_latent * mask + latent * (1.0 - mask)
                     elif masks is not None:
                         image_latent = None

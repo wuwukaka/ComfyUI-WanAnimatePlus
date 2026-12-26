@@ -52,6 +52,15 @@ def _is_directml_enabled():
         return bool(directml_check())
     return bool(getattr(mm, "directml_enabled", False))
 
+def _has_forward_hooks(module):
+    hooks = torch.nn.modules.module
+    return bool(
+        getattr(hooks, "_global_forward_pre_hooks", None)
+        or getattr(hooks, "_global_forward_hooks", None)
+        or any(m._forward_hooks or m._forward_pre_hooks for m in module.modules())
+    )
+
+
 def _module_first_device(module):
     for tensor in module.parameters(recurse=True):
         return tensor.device
@@ -1052,11 +1061,30 @@ class WanAttentionBlock(nn.Module):
         else:
             return torch.addcmul(shift_msa, norm_x, 1 + scale_msa)
 
-    def ffn_chunked(self, mod_x, num_chunks=4):
+    def ffn_chunked(self, mod_x, num_chunks=4, *, reuse_input=False):
         seq_len = mod_x.shape[1]
         if seq_len <= 8192 or num_chunks <= 1:
             return self.ffn(mod_x)
-        return torch.cat([self.ffn(chunk.contiguous()) for chunk in mod_x.chunk(num_chunks, dim=1)], dim=1)
+        chunks = mod_x.chunk(num_chunks, dim=1)
+        if (not reuse_input or torch.compiler.is_compiling() or not torch.is_inference_mode_enabled()
+                or type(mod_x) is not torch.Tensor or mod_x.size(0) != 1 or not mod_x.is_contiguous()
+                or type(self.ffn) is not nn.Sequential or _has_forward_hooks(self.ffn)):
+            return torch.cat([self.ffn(chunk.contiguous()) for chunk in chunks], dim=1)
+
+        # The caller owns a fresh modulation result. Each chunk is dead after its FFN.
+        parts = []
+        for chunk in chunks:
+            part = self.ffn(chunk.contiguous())
+            if (type(part) is torch.Tensor and part.shape == chunk.shape
+                    and part.device == chunk.device and part.dtype == chunk.dtype):
+                chunk.copy_(part)
+                parts.append(chunk)
+            else:
+                # Preserve autocast output types without rerunning earlier chunks.
+                reuse_input = False
+                parts.append(part)
+            del part
+        return mod_x if reuse_input else torch.cat(parts, dim=1)
 
     #region attention forward
     def forward(
@@ -1084,7 +1112,7 @@ class WanAttentionBlock(nn.Module):
         longcat_num_cond_latents=0, longcat_avatar_options=None, #longcat image cond amount
         x_onetoall_ref=None, onetoall_freqs=None, onetoall_ref=None, onetoall_ref_scale=1.0, #one-to-all
         e_tr=None, tr_num=0, tr_start=0, #token replacement
-        attention_mode_override=None, frame_tokens=None, transformer_options={}
+        attention_mode_override=None, frame_tokens=None, transformer_options={}, scail2_grid=None
     ):
         r"""
         Args:
@@ -1385,7 +1413,9 @@ class WanAttentionBlock(nn.Module):
             elif split_attn:
                 if nag_context is not None:
                     raise NotImplementedError("nag_context is not supported in split_cross_attn_ffn")
-                x = self.split_cross_attn_ffn(x, context, shift_mlp, scale_mlp, gate_mlp, clip_embed, grid_sizes)
+                x = self.split_cross_attn_ffn(
+                    x, context, shift_mlp, scale_mlp, gate_mlp, clip_embed, grid_sizes, scail2_grid
+                )
                 return x, x_ip, lynx_ref_feature, x_ovi
             else:
                 x += self.cross_attn(self.norm3(x.to(self.norm3.weight.dtype)).to(input_dtype), context, grid_sizes, clip_embed=clip_embed, audio_proj=audio_proj, audio_scale=audio_scale,
@@ -1421,7 +1451,8 @@ class WanAttentionBlock(nn.Module):
         # ffn
         if self.rope_func == "comfy_chunked" and not is_longcat and not use_token_replace and not zero_timestep:
             mod_x = torch.addcmul(shift_mlp, self.norm2(x.to(shift_mlp.dtype)), 1 + scale_mlp)
-            x_ffn = self.ffn_chunked(mod_x)
+            x_ffn = self.ffn_chunked(mod_x, reuse_input=scail2_grid is not None)
+            del mod_x
         else:
             if zero_timestep:
                 norm2_x = self.norm2(x)
@@ -1445,7 +1476,8 @@ class WanAttentionBlock(nn.Module):
                     mod_x = torch.addcmul(shift_mlp, self.norm2(x.to(shift_mlp.dtype)), 1 + scale_mlp)
 
                 del shift_mlp, scale_mlp
-                x_ffn = self.ffn_chunked(mod_x.to(input_dtype), num_chunks=2 if is_longcat else 1)
+                mod_x = mod_x.to(input_dtype)
+                x_ffn = self.ffn_chunked(mod_x, num_chunks=2 if is_longcat else 1)
                 del mod_x
 
         # gate_mlp
@@ -1475,14 +1507,19 @@ class WanAttentionBlock(nn.Module):
         return x, x_ip, lynx_ref_feature, x_ovi
 
 
-    def split_cross_attn_ffn(self, x, context, shift_mlp, scale_mlp, gate_mlp, clip_embed=None, grid_sizes=None):
+    def split_cross_attn_ffn(self, x, context, shift_mlp, scale_mlp, gate_mlp, clip_embed=None,
+                             grid_sizes=None, scail2_grid=None):
         # Get number of prompts
         num_prompts = context.shape[0]
         num_clip_embeds = 0 if clip_embed is None else clip_embed.shape[0]
         num_segments = max(num_prompts, num_clip_embeds)
 
-        # Extract spatial dimensions
-        frames, height, width = grid_sizes[0]  # Assuming batch size 1
+        # The original video grid excludes appended pose tokens and padding.
+        use_slices = (
+            scail2_grid is not None and not torch.compiler.is_compiling() and not torch.is_grad_enabled()
+            and 0 < num_segments <= scail2_grid[0] and math.prod(scail2_grid) <= x.size(1)
+        )
+        frames, height, width = scail2_grid if use_slices else grid_sizes[0]
         tokens_per_frame = height * width
 
         # Distribute frames across prompts
@@ -1499,7 +1536,10 @@ class WanAttentionBlock(nn.Module):
             # Convert frame indices to token indices
             start_idx = start_frame * tokens_per_frame
             end_idx = end_frame * tokens_per_frame
-            segment_indices = torch.arange(start_idx, end_idx, device=x.device, dtype=torch.long)
+            if use_slices:
+                segment_indices = slice(start_idx, end_idx)
+            else:
+                segment_indices = torch.arange(start_idx, end_idx, device=x.device, dtype=torch.long)
 
             # Get prompt segment (cycle through available prompts if needed)
             prompt_idx = i % num_prompts
@@ -1512,7 +1552,13 @@ class WanAttentionBlock(nn.Module):
                 segment_clip_embed = clip_embed[clip_idx:clip_idx+1]
 
             # Get tensor segment
-            x_segment = x[:, segment_indices, :].to(self.norm3.weight.dtype)
+            if use_slices:
+                # Keep the input independent, as with the original advanced indexing.
+                x_segment = x[:, segment_indices, :].to(
+                    dtype=self.norm3.weight.dtype, copy=True, memory_format=torch.contiguous_format
+                )
+            else:
+                x_segment = x[:, segment_indices, :].to(self.norm3.weight.dtype)
 
             # Process segment with its prompt and clip embedding
             processed_segment = self.cross_attn(self.norm3(x_segment), segment_context, clip_embed=segment_clip_embed)
@@ -2568,6 +2614,7 @@ class WanModel(torch.nn.Module):
                 transformer_options=transformer_options,
                 ntk_alphas=ntk_alphas,
                 context_window_start=kwargs.get("context_window_start", 0),
+                reuse_prefetch=kwargs.get("scail2_reuse_prefetch", False),
             )
 
         # Fast T2V path: bypass all extra checks for simple text-to-video inference
@@ -2751,6 +2798,7 @@ class WanModel(torch.nn.Module):
                 if scail_mask_x.shape[2:] != x[0].shape[2:]:
                     raise ValueError(f"SCAIL-2 ref_mask_latents shape {scail_mask_x.shape[2:]} does not match latent token grid {x[0].shape[2:]}")
                 x = [u + scail_mask_x for u in x]
+                del scail_mask_x
 
         # ovi audio model
         if self.audio_model is not None:
@@ -2855,6 +2903,7 @@ class WanModel(torch.nn.Module):
                     if scail_mask_x.shape[2:] != scail_x[0].shape[2:]:
                         raise ValueError(f"SCAIL-2 sam_latents shape {scail_mask_x.shape[2:]} does not match pose token grid {scail_x[0].shape[2:]}")
                     scail_x = [u + scail_mask_x for u in scail_x]
+                    del scail_mask_x
                 scail_x = [u.flatten(2).transpose(1, 2) for u in scail_x]
                 x = [torch.cat([u, v], dim=1) for u, v in zip(x, scail_x)]
                 seq_len += scail_x[0].shape[1]
@@ -2907,7 +2956,12 @@ class WanModel(torch.nn.Module):
             x = [torch.cat([u, end_ref_latent.unsqueeze(0)], dim=1) for end_ref_latent, u in zip(end_ref_latent, x)]
 
 
-        x = torch.cat([torch.cat([u, u.new_zeros(1, seq_len - u.size(1), u.size(2))], dim=1) for u in x])
+        if (self.pose_patch_embedding is not None and len(x) == 1
+                and isinstance(seq_len, int) and x[0].size(1) == seq_len):
+            # Keep private contiguous storage for subsequent in-place residuals.
+            x = x[0].clone(memory_format=torch.contiguous_format)
+        else:
+            x = torch.cat([torch.cat([u, u.new_zeros(1, seq_len - u.size(1), u.size(2))], dim=1) for u in x])
 
         if self.trainable_cond_mask is not None:
             x = x + cond_mask_weight[0]
@@ -3683,7 +3737,7 @@ class WanModel(torch.nn.Module):
     def _forward_scail2_fast(self, x, t, context, seq_len, freqs, scail_input,
                              is_uncond=False, current_step_percentage=0.0, current_step=0, last_step=False,
                              clip_fea=None, control_lora_enabled=False, uni3c_data=None, transformer_options={},
-                             ntk_alphas=None, context_window_start=0):
+                             ntk_alphas=None, context_window_start=0, reuse_prefetch=False):
         """Streamlined SCAIL-2 forward for the local CFG sampler path."""
         device = self.main_device
         ntk = ntk_alphas if ntk_alphas is not None else [1.0, 1.0, 1.0]
@@ -3715,10 +3769,13 @@ class WanModel(torch.nn.Module):
                 prefix_frames += scail_ref_frames
                 suffix_frames += scail_ref_frames
 
-        render_latent = None
-        if uni3c_data is not None:
+        use_uni3c = uni3c_data is not None and (
+            uni3c_data["start"] <= current_step_percentage <= uni3c_data["end"]
+            or (uni3c_data["end"] > 0 and current_step == 0 and current_step_percentage >= uni3c_data["start"])
+        )
+        if use_uni3c:
             render_latent = uni3c_data["render_latent"].to(device=device, dtype=self.base_dtype)
-            hidden_states = x[0].unsqueeze(0).clone().float()
+            hidden_states = x[0].unsqueeze(0).float()
             if hidden_states.shape[1] == 16:
                 hidden_states = torch.cat([hidden_states, torch.zeros_like(hidden_states[:, :4])], dim=1)
             if hidden_states.shape[2] != render_latent.shape[2]:
@@ -3729,6 +3786,7 @@ class WanModel(torch.nn.Module):
                     align_corners=False,
                 )
             render_latent = torch.cat([hidden_states[:, :20], render_latent], dim=1)
+            del hidden_states
 
         patch_embedding = self.expanded_patch_embedding if control_lora_enabled else self.original_patch_embedding
         _module_to_if_needed(patch_embedding, device)
@@ -3742,9 +3800,11 @@ class WanModel(torch.nn.Module):
             if scail_mask_x.shape[2:] != x[0].shape[2:]:
                 raise ValueError(f"SCAIL-2 ref_mask_latents shape {scail_mask_x.shape[2:]} does not match latent token grid {x[0].shape[2:]}")
             x = [u + scail_mask_x for u in x]
+            del scail_mask_x
 
-        grid_sizes = torch.stack([torch.tensor(u.shape[2:], device=device, dtype=torch.long) for u in x])
-        original_grid_sizes = grid_sizes.clone()
+        # unpatchify reads the grid on the host. Keep the block grid on its original device.
+        original_grid_sizes = [tuple(u.shape[2:]) for u in x]
+        grid_sizes = torch.tensor(original_grid_sizes, device=device, dtype=torch.long)
         x = [u.flatten(2).transpose(1, 2) for u in x]
         self.original_seq_len = x[0].shape[1]
 
@@ -3762,9 +3822,24 @@ class WanModel(torch.nn.Module):
                     if scail_mask_x.shape[2:] != scail_x.shape[2:]:
                         raise ValueError(f"SCAIL-2 sam_latents shape {scail_mask_x.shape[2:]} does not match pose token grid {scail_x.shape[2:]}")
                     scail_x = scail_x + scail_mask_x
+                    del scail_mask_x
                 scail_x = scail_x.flatten(2).transpose(1, 2)
-                x = [torch.cat([u, scail_x], dim=1) for u in x]
+                if (not torch.compiler.is_compiling() and not torch.is_grad_enabled()
+                        and len(x) == 1 and isinstance(seq_len, int) and self.original_seq_len == seq_len
+                        and type(x[0]) is torch.Tensor and type(scail_x) is torch.Tensor and x[0].is_cuda
+                        and x[0].size(0) == scail_x.size(0) == 1 and x[0].size(2) == scail_x.size(2)
+                        and x[0].device == scail_x.device and x[0].dtype == scail_x.dtype == torch.float32
+                        and self.base_dtype in (torch.float16, torch.bfloat16)):
+                    # Cast only after both mask additions, directly into the final token layout.
+                    packed = x[0].new_empty((1, seq_len + scail_x.size(1), x[0].size(2)), dtype=self.base_dtype)
+                    packed[:, :seq_len].copy_(x[0])
+                    packed[:, seq_len:].copy_(scail_x)
+                    x = [packed]
+                    del packed
+                else:
+                    x = [torch.cat([u, scail_x], dim=1) for u in x]
                 seq_len += scail_x.shape[1]
+                del scail_x
                 pose_frame_shape = scail_pose_latents.shape
 
         seq_lens = torch.tensor([u.size(1) for u in x], dtype=torch.int32)
@@ -3862,6 +3937,7 @@ class WanModel(torch.nn.Module):
             e=e,
             seq_lens=seq_lens,
             grid_sizes=grid_sizes,
+            scail2_grid=original_grid_sizes[0],
             freqs=freqs,
             context=context,
             clip_embed=clip_embed,
@@ -3876,35 +3952,37 @@ class WanModel(torch.nn.Module):
         )
 
         uni3c_controlnet_states = None
-        if uni3c_data is not None:
-            if (uni3c_data["start"] <= current_step_percentage <= uni3c_data["end"]) or (
-                    uni3c_data["end"] > 0 and current_step == 0 and current_step_percentage >= uni3c_data["start"]):
-                if uni3c_data["offload"] or self.uni3c_controlnet.device != self.main_device:
-                    self.uni3c_controlnet.to(self.main_device)
-                if e_raw.dim() != 2:
-                    raise RuntimeError(
-                        "SCAIL-2 fast path Uni3C expects raw 2D time embedding for controlnet "
-                        f"temb, got shape {tuple(e_raw.shape)}"
-                    )
-                with torch.autocast(device_type=mm.get_autocast_device(device), dtype=self.base_dtype, enabled=self.uni3c_controlnet.quantized):
-                    uni3c_controlnet_states = self.uni3c_controlnet(
-                        render_latent=render_latent.to(self.main_device, self.uni3c_controlnet.dtype),
-                        render_mask=uni3c_data["render_mask"],
-                        camera_embedding=uni3c_data["camera_embedding"],
-                        temb=e_raw.to(self.main_device),
-                        out_device=self.offload_device if uni3c_data["offload"] else device,
-                    )
-                if uni3c_data["offload"]:
-                    self.uni3c_controlnet.to(self.offload_device)
+        if use_uni3c:
+            if uni3c_data["offload"] or self.uni3c_controlnet.device != self.main_device:
+                self.uni3c_controlnet.to(self.main_device)
+            if e_raw.dim() != 2:
+                raise RuntimeError(
+                    "SCAIL-2 fast path Uni3C expects raw 2D time embedding for controlnet "
+                    f"temb, got shape {tuple(e_raw.shape)}"
+                )
+            with torch.autocast(device_type=mm.get_autocast_device(device), dtype=self.base_dtype, enabled=self.uni3c_controlnet.quantized):
+                uni3c_controlnet_states = self.uni3c_controlnet(
+                    render_latent=render_latent.to(self.main_device, self.uni3c_controlnet.dtype),
+                    render_mask=uni3c_data["render_mask"],
+                    camera_embedding=uni3c_data["camera_embedding"],
+                    temb=e_raw.to(self.main_device),
+                    out_device=self.offload_device if uni3c_data["offload"] else device,
+                )
+            del render_latent
+            if uni3c_data["offload"]:
+                self.uni3c_controlnet.to(self.offload_device)
 
-        if torch.cuda.is_available():
-            cuda_stream = None
-            events = [torch.cuda.Event() for _ in self.blocks]
-            swap_start_idx = len(self.blocks) - self.blocks_to_swap if self.blocks_to_swap > 0 else len(self.blocks)
-        else:
-            cuda_stream = None
-            events = None
-            swap_start_idx = len(self.blocks)
+        swap_start_idx = len(self.blocks)
+        if torch.cuda.is_available() and self.blocks_to_swap > 0:
+            swap_start_idx -= self.blocks_to_swap
+        prefetch = self.prefetch_blocks > 0 and swap_start_idx < len(self.blocks)
+        prefetch_events = {}
+        reuse_prefetch = (
+            prefetch and reuse_prefetch and not torch.compiler.is_compiling() and torch.is_inference_mode_enabled()
+            and getattr(device, "type", None) == "cuda" and getattr(self.offload_device, "type", None) == "cpu"
+            and all(type(getattr(block, "_orig_mod", block)) is WanAttentionBlock for block in self.blocks)
+            and not _has_forward_hooks(self.blocks)
+        )
 
         attn_override_blocks = attention_mode = None
         attention_mode_override_active = False
@@ -3923,23 +4001,24 @@ class WanModel(torch.nn.Module):
             else:
                 attention_mode = None
 
-            if self.prefetch_blocks > 0:
-                for prefetch_offset in range(1, self.prefetch_blocks + 1):
-                    prefetch_idx = b + prefetch_offset
-                    if prefetch_idx < len(self.blocks) and self.blocks_to_swap > 0 and prefetch_idx >= swap_start_idx:
-                        context_mgr = torch.cuda.stream(cuda_stream) if torch.cuda.is_available() and cuda_stream is not None else nullcontext()
-                        with context_mgr:
-                            self.blocks[prefetch_idx].to(device, non_blocking=self.use_non_blocking)
-                            if events is not None:
-                                events[prefetch_idx].record(cuda_stream)
+            if prefetch:
+                for idx in range(max(b + 1, swap_start_idx), min(b + 1 + self.prefetch_blocks, len(self.blocks))):
+                    if not reuse_prefetch or idx not in prefetch_events:
+                        self.blocks[idx].to(device, non_blocking=self.use_non_blocking)
+                    if idx not in prefetch_events:
+                        prefetch_events[idx] = torch.cuda.Event()
+                    # Only the last record, immediately before the preceding block, is consumed.
+                    if idx == b + 1:
+                        prefetch_events[idx].record()
 
             if self.block_swap_debug:
                 transfer_start = time.perf_counter()
             if b >= swap_start_idx and self.blocks_to_swap > 0:
-                if self.prefetch_blocks > 0 and events is not None:
-                    if not events[b].query():
-                        events[b].synchronize()
-                block.to(device)
+                ready = prefetch_events.pop(b, None)
+                if ready is not None and not ready.query():
+                    ready.synchronize()
+                if ready is None or not reuse_prefetch:
+                    block.to(device)
             if self.block_swap_debug:
                 transfer_end = time.perf_counter()
                 transfer_time = transfer_end - transfer_start
@@ -4103,7 +4182,7 @@ class WanModel(torch.nn.Module):
         Args:
             x (List[Tensor]):
                 List of patchified features, each with shape [L, C_out * prod(patch_size)]
-            grid_sizes (Tensor):
+            grid_sizes (Tensor or list of tuples):
                 Original spatial-temporal grid dimensions before patching,
                     shape [B, 3] (3 dimensions correspond to F_patches, H_patches, W_patches)
 
@@ -4114,7 +4193,8 @@ class WanModel(torch.nn.Module):
 
         c = self.out_dim
         out = []
-        for u, v in zip(x, grid_sizes.tolist()):
+        grids = grid_sizes.tolist() if isinstance(grid_sizes, torch.Tensor) else grid_sizes
+        for u, v in zip(x, grids):
             u = u[: math.prod(v)].view(*v, *self.patch_size, c)
             u = torch.einsum("fhwpqrc->cfphqwr", u)
             u = u.reshape(c, *[i * j for i, j in zip(v, self.patch_size)])

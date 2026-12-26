@@ -73,6 +73,16 @@ try:
     def _apply_lora_cuda(weight, lora_diff_0, lora_diff_1, lora_diff_2, lora_strength):
         patch_diff = torch.mm(lora_diff_0.flatten(start_dim=1), lora_diff_1.flatten(start_dim=1)).reshape(weight.shape)
         alpha = lora_diff_2 / lora_diff_1.shape[0] if lora_diff_2 != 0.0 else 1.0
+        if (not torch.is_grad_enabled() and type(weight) in (torch.Tensor, nn.Parameter)
+                and type(patch_diff) is torch.Tensor and type(lora_strength) is torch.Tensor
+                and weight.ndim == 2 and weight.is_contiguous() and patch_diff.is_contiguous()
+                and lora_strength.ndim == 0 and weight.device == patch_diff.device == lora_strength.device
+                and weight.dtype == patch_diff.dtype == lora_strength.dtype
+                and weight.dtype in (torch.float16, torch.bfloat16, torch.float32)):
+            # Only the fresh mm result is mutable. Keep the two CUDA roundings separate.
+            patch_diff.mul_(lora_strength)
+            patch_diff.mul_(alpha)
+            return torch.add(weight, patch_diff, out=patch_diff)
         return weight + patch_diff * lora_strength * alpha
 except RuntimeError:
     pass
@@ -667,8 +677,10 @@ class CustomLinear(nn.Linear):
             )
         return weight
 
-    def _align_scale_weight_to_weight(self, weight):
+    def _align_scale_weight_to_weight(self, weight, *, broadcast_rows=False):
         sw = self.scale_weight.to(weight.device, weight.dtype)
+        if broadcast_rows and sw.ndim == 2 and sw.shape[1] == 1 and sw.shape[0] in (1, weight.shape[0]):
+            return sw
 
         # Block-wise scales may be stored in compressed form. Expand only
         # along the input-feature axis so the scale stays attached to weight.
@@ -778,13 +790,30 @@ class CustomLinear(nn.Linear):
 
         # Only apply scale_weight for non-GGUF models
         if not self.is_gguf and self.scale_weight is not None:
-            sw = self._align_scale_weight_to_weight(weight)
+            # Only a real FP8 -> floating point conversion owns private scratch space.
+            # A same-dtype .to(input) can return the original parameter.
+            private_weight = (
+                not torch.compiler.is_compiling() and not torch.is_grad_enabled()
+                and getattr(self, "_comfy_quant_format", None) is None
+                and type(self.weight) in (torch.Tensor, nn.Parameter)
+                and self.weight.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
+                and type(weight) is torch.Tensor and weight.is_cuda and weight.ndim == 2
+                and weight.dtype in (torch.float16, torch.bfloat16, torch.float32)
+                and weight.is_contiguous() and type(self.scale_weight) is torch.Tensor
+            )
+            sw = self._align_scale_weight_to_weight(weight, broadcast_rows=private_weight)
             try:
-                weight = weight * sw
+                if (private_weight and sw.ndim <= 2
+                        and (sw.ndim < 1 or sw.shape[-1] in (1, weight.shape[1]))
+                        and (sw.ndim < 2 or sw.shape[0] in (1, weight.shape[0]))):
+                    weight.mul_(sw)
+                else:
+                    weight = weight * sw
             except RuntimeError as e:
                 raise RuntimeError(
                     f"scale_weight shape {tuple(sw.shape)} is not compatible with weight shape {tuple(weight.shape)}"
                 ) from e
+            del sw
 
         weight = self._get_weight_with_lora(weight)
         self._check_linear_weight_shape(weight, input)
