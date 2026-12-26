@@ -36,7 +36,7 @@ import folder_paths
 import comfy.sample
 import comfy.samplers
 import comfy.model_sampling
-from .wanvideo.modules.model import rope_params
+from .wanvideo.modules.model import WanModel, rope_params, _has_forward_hooks, _uni3c_active
 from .custom_linear import remove_lora_from_module, set_lora_params, _replace_linear
 from .wanvideo.schedulers import get_scheduler, scheduler_list
 from .gguf.gguf import set_lora_params_gguf
@@ -177,6 +177,31 @@ def _wananimate_pingpong_window(video: torch.Tensor, start: int, end: int, canva
     return video[..., indices, :, :]
 
 
+def _sampling_timestep(t, device):
+    # Preserve the independent one-element input without materializing a CUDA scalar on the host.
+    if type(t) is torch.Tensor and t.is_cuda and t.ndim == 0 and t.dtype in (torch.int64, torch.float32):
+        return t.detach().reshape(1).to(device=device, copy=True)
+    return torch.tensor([t]).to(device)
+
+
+def _shared_scail_reference(data, transformer):
+    ref = data.get("ref_latent_pos")
+    return (type(ref) is torch.Tensor and ref is data.get("ref_latent_neg")
+            and type(transformer) is WanModel and "forward" not in vars(transformer)
+            and not _has_forward_hooks(transformer, recurse=False))
+
+
+def _scail_to_device(data, device, dtype, transformer):
+    # Both callers own this shallow copy. The model only reads the reference for torch.cat.
+    shared = _shared_scail_reference(data, transformer)
+    if shared:
+        data["ref_latent_neg"] = None
+    result = dict_to_device(data, device, dtype)
+    if shared:
+        result["ref_latent_neg"] = result["ref_latent_pos"]
+    return result
+
+
 class WanVideoSampler:
     @classmethod
     def INPUT_TYPES(s):
@@ -304,6 +329,7 @@ class WanVideoSampler:
         if model["auto_cpu_offload"] is False:
             transformer = compile_model(transformer, model["compile_args"])
 
+        is_wananimate = getattr(transformer, "pose_patch_embedding", None) is not None
         multitalk_sampling = image_embeds.get("multitalk_sampling", False)
         everanimate_sampling = image_embeds.get("everanimate", False)
 
@@ -958,7 +984,9 @@ class WanVideoSampler:
                         size=(noise.shape[1], noise.shape[2], noise.shape[3]),
                         mode='trilinear',
                         align_corners=False
-                    ).repeat(1, noise.shape[0], 1, 1, 1)
+                    )
+                    if not (is_wananimate or image_embeds.get("scail_embeds") is not None):
+                        noise_mask = noise_mask.repeat(1, noise.shape[0], 1, 1, 1)
 
         scail_freeze_latents = image_embeds.get("scail_freeze_latents", None)
         if scail_freeze_latents is not None and not multitalk_sampling and not wananimate_loop and not everanimate_sampling and not scail2_looping:
@@ -976,6 +1004,7 @@ class WanVideoSampler:
                     device=freeze_latents.device, dtype=freeze_latents.dtype,
                 )
                 freeze_latents = torch.cat([freeze_latents, pad], dim=1)
+                del pad
             elif freeze_latents.shape[1] > noise.shape[1]:
                 freeze_latents = freeze_latents[:, :noise.shape[1]]
 
@@ -1004,6 +1033,7 @@ class WanVideoSampler:
                     device=raw_freeze_mask.device, dtype=raw_freeze_mask.dtype,
                 )
                 raw_freeze_mask = torch.cat([raw_freeze_mask, pad], dim=0)
+                del pad
             elif raw_freeze_mask.shape[0] > noise.shape[1]:
                 raw_freeze_mask = raw_freeze_mask[:noise.shape[1]]
 
@@ -1019,7 +1049,7 @@ class WanVideoSampler:
             freeze = scail_freeze_mask[0, :1].to(base_noise)
             noise = (original_image * freeze + base_noise * (1 - freeze)).detach()
             log.info(f"SCAIL-2 freeze_mask active: protecting {int((raw_freeze_mask > 0).any(dim=(1, 2)).sum().item())} latent frames")
-
+            del base_noise, freeze, freeze_latents, raw_freeze_mask
         # extra latents (Pusa) and 5b
         latents_to_insert = add_index = noise_multipliers = None
         extra_latents = image_embeds.get("extra_latents", None)
@@ -1111,18 +1141,22 @@ class WanVideoSampler:
         uni3c_data = uni3c_data_input = None
         if uni3c_embeds is not None:
             transformer.uni3c_controlnet = uni3c_embeds["controlnet"]
-            render_latent = uni3c_embeds["render_latent"].to(offload_device if scail2_looping else device)
+            # WanAnimate's inner loop transfers slices of the original render directly.
             uni3c_data = uni3c_embeds.copy()
-            if not scail2_looping and render_latent.shape != noise.shape:
-                # If temporal is shorter (prefix/transition expansion), pad with first frame at beginning
-                if has_prefix and render_latent.shape[2] < noise.shape[1]:
-                    pad_len = noise.shape[1] - render_latent.shape[2]
-                    first_frame = render_latent[:, :, :1].repeat(1, 1, pad_len, 1, 1)
-                    render_latent = torch.cat([first_frame, render_latent], dim=2)
-                    log.info(f"Uni3C: padded render_latent by {pad_len} latent frames for prefix canvas expansion")
-                if render_latent.shape != noise.shape:
-                    render_latent = torch.nn.functional.interpolate(render_latent, size=(noise.shape[1], noise.shape[2], noise.shape[3]), mode='trilinear', align_corners=False)
-            uni3c_data["render_latent"] = render_latent
+            if not (is_wananimate and wananimate_loop and not scail2_looping):
+                render_latent = uni3c_embeds["render_latent"].to(offload_device if scail2_looping else device)
+                if not scail2_looping and render_latent.shape != noise.shape:
+                    # If temporal is shorter (prefix/transition expansion), pad with first frame at beginning
+                    if has_prefix and render_latent.shape[2] < noise.shape[1]:
+                        pad_len = noise.shape[1] - render_latent.shape[2]
+                        first_frame = render_latent[:, :, :1].expand(-1, -1, pad_len if render_latent.size(2) else 0, -1, -1)
+                        render_latent = torch.cat([first_frame, render_latent], dim=2)
+                        del first_frame
+                        log.info(f"Uni3C: padded render_latent by {pad_len} latent frames for prefix canvas expansion")
+                    if render_latent.shape != noise.shape:
+                        render_latent = torch.nn.functional.interpolate(render_latent, size=(noise.shape[1], noise.shape[2], noise.shape[3]), mode='trilinear', align_corners=False)
+                uni3c_data["render_latent"] = render_latent
+                del render_latent
 
         # Enhance-a-video (feta)
         if feta_args is not None and latent_video_length > 1:
@@ -1437,10 +1471,15 @@ class WanVideoSampler:
                 log.info(f"  {k}: {v.shape if isinstance(v, torch.Tensor) else v}")
             scail_data = scail_embeds.copy()
             if not scail_context_windowed:
-                scail_data = dict_to_device(scail_data, device, dtype)
+                scail_data = _scail_to_device(scail_data, device, dtype, transformer)
         scail2_fast_path_fallback_logged = False
 
         def _scail_index_dim1(tensor, indices):
+            if (type(tensor) is torch.Tensor and type(indices) in (list, tuple, range) and len(indices)
+                    and type(indices[0]) is int and 0 <= indices[0] <= tensor.size(1) - len(indices)
+                    and all(type(i) is int and i == indices[0] + j for j, i in enumerate(indices))):
+                # Keep index_select's independent contiguous output even if no transfer follows.
+                return tensor.narrow(1, indices[0], len(indices)).clone(memory_format=torch.contiguous_format)
             index = torch.as_tensor(indices, dtype=torch.long, device=tensor.device)
             return tensor.index_select(1, index)
 
@@ -1459,10 +1498,13 @@ class WanVideoSampler:
         def _scail_context_data_to_like(active_data, indices, prepend_count, like):
             out = {}
             windowed_keys = {"pose_latent", "sam_latents", "ref_mask_latents"}
+            shared = _shared_scail_reference(active_data, transformer)
             for key, value in active_data.items():
-                if key in windowed_keys:
+                if key in windowed_keys or (shared and key == "ref_latent_neg"):
                     continue
                 out[key] = _scail_to_like(value, like)
+            if shared:
+                out["ref_latent_neg"] = out["ref_latent_pos"]
 
             pose_latent = active_data.get("pose_latent", None)
             if pose_latent is not None:
@@ -1717,7 +1759,10 @@ class WanVideoSampler:
                 elif multitalk_sampling and multitalk_audio_embeds is not None:
                     multitalk_audio_input = multitalk_audio_embeds
 
-                if context_window is not None and uni3c_data is not None and uni3c_data["render_latent"].shape[2] != context_frames:
+                # Keep the control descriptor for model dispatch, but avoid slicing inactive windows.
+                if (context_window is not None and uni3c_data is not None
+                        and uni3c_data["render_latent"].shape[2] != context_frames
+                        and _uni3c_active(uni3c_data, current_step_percentage, idx)):
                     uni3c_data_input = {"render_latent": uni3c_data["render_latent"][:, :, context_window]}
                     for k in uni3c_data:
                         if k != "render_latent":
@@ -2204,12 +2249,20 @@ class WanVideoSampler:
                 base_params["simple_scail2"] = scail2_fast_path
                 if scail2_fast_path:
                     base_params["simple_t2v"] = False
-                    # The loader owns device placement for automatic offload and special quantized weights.
-                    base_params["scail2_reuse_prefetch"] = (
-                        not model["auto_cpu_offload"] and gguf_reader is None
+                if scail2_fast_path or is_wananimate:
+                    # Only plain BlockSwap owns placement. Never store a copy of the loader's state dict.
+                    plain_swap = (
+                        transformer.blocks_to_swap > 0 and not model["auto_cpu_offload"] and gguf_reader is None
                         and not getattr(transformer, "comfy_quant_patched", False)
                         and (not model["compile_args"] or model["compile_args"].get("compile_transformer_blocks_only", False))
                     )
+                    if plain_swap:
+                        base_params["reuse_prefetch"] = True
+                        if (not model["compile_args"] and not merge_loras and not control_lora
+                                and model["quantization"] in ("fp8_e4m3fn_scaled", "fp8_e5m2_scaled")
+                                and type(transformer) is WanModel and "forward" not in vars(transformer)
+                                and isinstance(model["sd"], dict) and not _has_forward_hooks(transformer, recurse=False)):
+                            base_params["swap_source"] = model["sd"]
 
                 batch_size = 1
 
@@ -2221,6 +2274,16 @@ class WanVideoSampler:
 
                 try:
                     if not batched_cfg and guidance_mode not in ("cfg_chain", "apg_chain"):
+                        # Only reuse the step across the two adjacent, unwrapped SCAIL-2 passes.
+                        paired_lora_step = (
+                            scail2_fast_path and transformer.lora_scheduling_enabled and not math.isclose(cfg_scale, 1.0)
+                            and type(transformer) is WanModel and "forward" not in vars(transformer)
+                            and transformer.blocks_to_swap <= 0 and not model["auto_cpu_offload"]
+                            and not model["compile_args"] and not control_lora and gguf_reader is None
+                            and not transformer.offload_img_emb and not transformer.offload_txt_emb
+                            and not getattr(transformer, "comfy_quant_patched", False)
+                            and torch.is_inference_mode_enabled() and not _has_forward_hooks(transformer)
+                        )
                         #conditional (positive) pass
                         if pos_latent is not None: # for humo
                             base_params['x'] = [torch.cat([z[:, :-humo_reference_count], pos_latent], dim=1)]
@@ -2252,6 +2315,8 @@ class WanVideoSampler:
 
                         #unconditional (negative) pass
                         base_params['is_uncond'] = True
+                        if paired_lora_step:
+                            base_params["paired_lora_step"] = True
                         base_params['clip_fea'] = clip_fea_neg if clip_fea_neg is not None else clip_fea
                         base_params["add_text_emb"] = qwenvl_embeds_neg.to(device) if qwenvl_embeds_neg is not None else None # QwenVL embeddings for Bindweave
                         base_params['y'] = [image_cond_neg.to(z)] if image_cond_neg is not None else base_params['y']
@@ -2262,7 +2327,7 @@ class WanVideoSampler:
                             if face_slot is not None and "negative" in face_slot:
                                 base_params["wananim_face_pixel_values"] = None
                             else:
-                                base_params["wananim_face_pixel_values"] = torch.zeros_like(wananim_face_pixels).to(device, torch.float32) - 1
+                                base_params["wananim_face_pixel_values"] = torch.full_like(wananim_face_pixels, -1, device=device, dtype=torch.float32)
                         if humo_audio_input_neg is not None:
                             base_params['humo_audio'] = humo_audio_input_neg
                         if neg_latent is not None:
@@ -2273,6 +2338,8 @@ class WanVideoSampler:
                             pred_id=cache_state[1] if cache_state else None,
                             vace_data=vace_data, attn_cond=attn_cond_neg,
                             **base_params)
+                        if paired_lora_step:
+                            del base_params["paired_lora_step"]
                         noise_pred_uncond_text = noise_pred_uncond_text[0]
                         noise_pred_ovi_uncond = noise_pred_ovi_uncond[0] if noise_pred_ovi_uncond is not None else None
 
@@ -2391,6 +2458,7 @@ class WanVideoSampler:
                     raise e
 
                 # Post-processing (standard CFG only; chain modes use their own formulas)
+                reuse_cfg_delta = False
                 if guidance_mode not in ("cfg_chain", "apg_chain"):
                     #https://github.com/WeichenFan/CFG-Zero-star/
                     alpha = 1.0
@@ -2400,7 +2468,19 @@ class WanVideoSampler:
                             noise_pred_uncond_text.view(batch_size, -1)
                         ).view(batch_size, 1, 1, 1)
 
-                    noise_pred_uncond_text = noise_pred_uncond_text * alpha
+                    reuse_cfg_delta = (
+                        (scail2_fast_path or is_wananimate) and guidance_mode == "cfg"
+                        and not scail2_fast_path_blocked_by_experimental_sampling
+                        and torch.is_inference_mode_enabled() and not torch.compiler.is_compiling()
+                        and not torch.is_autocast_enabled() and type(cfg_scale) is float
+                        and type(noise_pred_cond) is torch.Tensor and type(noise_pred_uncond_text) is torch.Tensor
+                        and noise_pred_cond.is_cuda and noise_pred_cond.device == noise_pred_uncond_text.device
+                        and noise_pred_cond.dtype == noise_pred_uncond_text.dtype == torch.float32
+                        and noise_pred_cond.shape == noise_pred_uncond_text.shape
+                        and noise_pred_cond.is_contiguous() and noise_pred_uncond_text.is_contiguous()
+                    )
+                    if not reuse_cfg_delta:  # alpha is exactly 1.0 for ordinary CFG.
+                        noise_pred_uncond_text = noise_pred_uncond_text * alpha
 
                     if use_tangential:
                         noise_pred_uncond_text = tangential_projection(noise_pred_cond, noise_pred_uncond_text)
@@ -2448,7 +2528,7 @@ class WanVideoSampler:
                     base_params["add_text_emb"] = qwenvl_embeds_neg.to(device) if qwenvl_embeds_neg is not None else None
                     base_params['y'] = [image_cond_neg.to(z)] if image_cond_neg is not None else base_params['y']
                     if wananim_face_pixels is not None:
-                        base_params['wananim_face_pixel_values'] = torch.zeros_like(wananim_face_pixels).to(device, torch.float32) - 1
+                        base_params['wananim_face_pixel_values'] = torch.full_like(wananim_face_pixels, -1, device=device, dtype=torch.float32)
                     if humo_audio_input_neg is not None:
                         base_params['humo_audio'] = humo_audio_input_neg
                     if neg_latent is not None:
@@ -2527,7 +2607,7 @@ class WanVideoSampler:
                     base_params["add_text_emb"] = qwenvl_embeds_neg.to(device) if qwenvl_embeds_neg is not None else None
                     base_params['y'] = [image_cond_neg.to(z)] if image_cond_neg is not None else base_params['y']
                     if wananim_face_pixels is not None:
-                        base_params['wananim_face_pixel_values'] = torch.zeros_like(wananim_face_pixels).to(device, torch.float32) - 1
+                        base_params['wananim_face_pixel_values'] = torch.full_like(wananim_face_pixels, -1, device=device, dtype=torch.float32)
                     if humo_audio_input_neg is not None:
                         base_params['humo_audio'] = humo_audio_input_neg
                     if neg_latent is not None:
@@ -2573,6 +2653,11 @@ class WanVideoSampler:
                         [_momentum_buf_I, _momentum_buf_TI],
                         apg_eta, apg_norm_threshold)
                     noise_pred = (z - x_guided) / sigma
+                elif reuse_cfg_delta:
+                    # Separate subtraction, scaling and addition preserve both rounding points.
+                    noise_pred = noise_pred_cond - noise_pred_uncond_text
+                    noise_pred.mul_(cfg_scale)
+                    torch.add(noise_pred_uncond_text, noise_pred, out=noise_pred)
                 else:
                     noise_pred = noise_pred_uncond_text + cfg_scale * (noise_pred_cond - noise_pred_uncond_text)
                 del noise_pred_uncond_text, noise_pred_cond
@@ -2611,7 +2696,11 @@ class WanVideoSampler:
         elif not multitalk_sampling and samples is not None and noise_mask is not None:
             thresholds = torch.arange(len(timesteps), dtype=original_image.dtype) / len(timesteps)
             thresholds = thresholds.reshape(-1, 1, 1, 1, 1).to(device)
-            noise_mask = noise_mask.repeat(len(timesteps), 1, 1, 1, 1).to(device=device, dtype=thresholds.dtype)
+            # Interpolation produces one spatial mask, shared by all channels and steps.
+            if is_wananimate or scail_data is not None:
+                noise_mask = noise_mask.to(device=device, dtype=thresholds.dtype)
+            else:
+                noise_mask = noise_mask.repeat(len(timesteps), 1, 1, 1, 1).to(device=device, dtype=thresholds.dtype)
             masks = (1.0 - noise_mask) > thresholds
 
         latent_shift_loop = False
@@ -3101,9 +3190,9 @@ class WanVideoSampler:
                 else:
                     out = tensor.narrow(dim, tensor.shape[dim] - 1, 1).narrow(dim, 0, 0)
                 if out.shape[dim] < length:
-                    pad_shape = [1] * tensor.ndim
+                    pad_shape = [-1] * tensor.ndim
                     pad_shape[dim] = length - out.shape[dim]
-                    last = tensor.narrow(dim, tensor.shape[dim] - 1, 1).repeat(*pad_shape)
+                    last = tensor.narrow(dim, tensor.shape[dim] - 1, 1).expand(*pad_shape)
                     out = torch.cat([out, last], dim=dim)
                 return out
 
@@ -3113,7 +3202,7 @@ class WanVideoSampler:
                 if tensor.shape[1] > length:
                     return tensor[:, :length]
                 if tensor.shape[1] < length:
-                    pad = tensor[:, -1:].repeat(1, length - tensor.shape[1], 1, 1)
+                    pad = tensor[:, -1:].expand(-1, length - tensor.shape[1] if tensor.size(1) else 0, -1, -1)
                     return torch.cat([tensor, pad], dim=1)
                 return tensor
 
@@ -3806,7 +3895,7 @@ class WanVideoSampler:
                         pad_source = valid[:, :, :1]
                     else:
                         pad_source = _slice_with_last_pad(render_latent, chunk_start // 4, 1, 2)
-                    handoff = pad_source.repeat(1, 1, handoff_latents, 1, 1)
+                    handoff = pad_source.expand(-1, -1, handoff_latents, -1, -1)
                     local_render_latent = torch.cat([handoff, valid], dim=2)
                 else:
                     local_render_latent = valid
@@ -3971,7 +4060,7 @@ class WanVideoSampler:
                         latent = _apply_local_freeze_state(latent, full_freeze_state).detach()
 
                     local_scail_data = _build_chunk_scail_data(scail_data, chunk_start, local_freeze_mask, chunk_idx == 0)
-                    local_scail_data = dict_to_device(local_scail_data, device, dtype)
+                    local_scail_data = _scail_to_device(local_scail_data, device, dtype, transformer)
                     local_uni3c_data = _build_chunk_uni3c_data(chunk_start, chunk_idx == 0)
                     local_scail_freeze_mask = full_freeze_state["scail_mask"] if full_freeze_state is not None else None
 
@@ -3995,11 +4084,7 @@ class WanVideoSampler:
                                 phase_freeze_state = full_freeze_state
                                 scail_freeze_mask = local_scail_freeze_mask
 
-                            # Keep a fresh timestep per step without reading a CUDA scalar on the host.
-                            if type(t) is torch.Tensor and t.is_cuda and t.ndim == 0 and t.dtype in (torch.int64, torch.float32):
-                                timestep = t.detach().reshape(1).to(device=device, copy=True)
-                            else:
-                                timestep = torch.tensor([t]).to(device)
+                            timestep = _sampling_timestep(t, device)
                             latent_model_input = latent.to(device)
                             noise_pred, _, self.cache_state = predict_with_cfg(
                                 latent_model_input,
@@ -4337,7 +4422,10 @@ class WanVideoSampler:
 
                     current_step_percentage = idx / len(timesteps)
 
-                    timestep = torch.tensor([t]).to(device)
+                    if scail_data is not None or is_wananimate:
+                        timestep = _sampling_timestep(t, device)
+                    else:
+                        timestep = torch.tensor([t]).to(device)
                     if is_pusa or ((is_5b or transformer.is_longcat) and clean_latent_indices):
                         orig_timestep = timestep
                         timestep = timestep.unsqueeze(1).repeat(1, latent_video_length)
@@ -4378,7 +4466,6 @@ class WanVideoSampler:
                         lat_h = latent.shape[-2]
                         lat_w = latent.shape[-1]
                         # ============================================
-                        counter = torch.zeros_like(latent_model_input, device=device)
                         noise_pred = torch.zeros_like(latent_model_input, device=device)
                         context_latent_offset = wananim_static_ref_latents
                         context_target_length = latent_video_length - context_latent_offset
@@ -4397,9 +4484,22 @@ class WanVideoSampler:
 
                         # Validate all context windows before processing
                         max_idx = context_target_length
+                        compact_weights = (
+                            (scail_context_windowed or is_wananimate) and type(latent_model_input) is torch.Tensor
+                            and latent_model_input.ndim == 4 and context_options["fuse_method"] in ("linear", "pyramid")
+                        )
                         for window_indices in context_queue:
                             if not all(0 <= idx < max_idx for idx in window_indices):
                                 raise ValueError(f"Invalid context window indices {window_indices} for target latent length {max_idx}")
+                            # Repeated indices in a looped window can have competing advanced-index writes.
+                            if compact_weights:
+                                compact_weights = len(window_indices) > 0 and all(
+                                    window_indices[j - 1] < window_indices[j] for j in range(1, len(window_indices))
+                                )
+                        # Both masks vary only in time. Keep the full latent length including static references.
+                        counter = torch.zeros_like(
+                            latent_model_input[:1, :, :1, :1] if compact_weights else latent_model_input, device=device
+                        )
 
                         context_full_length = context_latent_offset + context_target_length
 
@@ -4474,7 +4574,8 @@ class WanVideoSampler:
                             return pose_latents.index_select(2, latent_indices)
 
                         for i, c in enumerate(context_queue):
-                            window_id = self.window_tracker.get_window_id(c)
+                            if cache_args is not None or context_options["verbose"]:
+                                window_id = self.window_tracker.get_window_id(c)
                             target_c = [context_latent_offset + ci for ci in c] if context_latent_offset > 0 else c
 
                             if cache_args is not None:
@@ -4703,9 +4804,11 @@ class WanVideoSampler:
                                 if partial_wananim_face_pixels is not None:
                                     prefix_face = wananim_face_pixels[:, :, :prefix_prepend_latents * 4].to(device, dtype)
                                     partial_wananim_face_pixels = torch.cat([prefix_face, partial_wananim_face_pixels], dim=2)
+                                    del prefix_face
                                 if partial_wananim_pose_latents is not None:
                                     prefix_pose = wananim_pose_latents[:, :, :prefix_prepend_latents].to(device, dtype)
                                     partial_wananim_pose_latents = torch.cat([prefix_pose, partial_wananim_pose_latents], dim=2)
+                                    del prefix_pose
                             # ================================================================
 
                             if context_latent_offset > 0 and (
@@ -4851,10 +4954,14 @@ class WanVideoSampler:
                             if mocha_embeds is not None:
                                 noise_pred_context = noise_pred_context[:, :orig_model_input_frames]
 
-                            window_mask = create_window_mask(noise_pred_context, c, context_target_length, context_overlap, looped=is_looped, window_type=context_options["fuse_method"])
+                            window_mask = create_window_mask(
+                                noise_pred_context[:1, :, :1, :1] if compact_weights else noise_pred_context,
+                                c, context_target_length, context_overlap, looped=is_looped, window_type=context_options["fuse_method"]
+                            )
                             write_c = target_c if context_latent_offset > 0 else c
                             noise_pred[:, write_c] += noise_pred_context * window_mask
                             counter[:, write_c] += window_mask
+                            del window_mask, noise_pred_context
                             context_pbar.update_absolute(step_start_progress + (i + 1) * fraction_per_context, len(timesteps))
                         if context_latent_offset > 0:
                             noise_pred[:, :context_latent_offset] = 0
@@ -5145,8 +5252,9 @@ class WanVideoSampler:
                                 if temporal_ref_latents is not None and msk.shape[1] != temporal_ref_latents.shape[1]:
                                     if temporal_ref_latents.shape[1] < msk.shape[1]:
                                         pad_len = msk.shape[1] - temporal_ref_latents.shape[1]
-                                        pad_tensor = temporal_ref_latents[:, -1:].repeat(1, pad_len, 1, 1)
+                                        pad_tensor = temporal_ref_latents[:, -1:].expand(-1, pad_len if temporal_ref_latents.size(1) else 0, -1, -1)
                                         temporal_ref_latents = torch.cat([temporal_ref_latents, pad_tensor], dim=1)
+                                        del pad_tensor
                                     else:
                                         temporal_ref_latents = temporal_ref_latents[:, :msk.shape[1]]
 
@@ -5155,10 +5263,10 @@ class WanVideoSampler:
                                     temporal_ref_latents = torch.cat([msk, temporal_ref_latents], dim=0) # 4+C T H W
                                     image_cond_in = torch.cat([ref_part.to(device), temporal_ref_latents], dim=1) # 4+C T+trefs H W
                                 else:
-                                    image_cond_in = torch.cat([torch.tile(torch.zeros_like(noise[:1]), [4, 1, 1, 1]), torch.zeros_like(noise)], dim=0).to(device)
+                                    image_cond_in = noise.new_zeros((noise.size(0) + 4, *noise.shape[1:]), device=device)
                                 del temporal_ref_latents, msk, bg_image_slice
                             else:
-                                image_cond_in = torch.cat([torch.tile(torch.zeros_like(noise[:1]), [4, 1, 1, 1]), torch.zeros_like(noise)], dim=0).to(device)
+                                image_cond_in = noise.new_zeros((noise.size(0) + 4, *noise.shape[1:]), device=device)
 
                             pose_input_slice = None
                             if pose_images is not None:
@@ -5178,17 +5286,18 @@ class WanVideoSampler:
                             # ============ Prefix prepend for looping: copy first frame of current chunk ============
                             if loop_extra_prefix_latents > 0:
                                 if pose_input_slice is not None:
-                                    first_pose = pose_input_slice[:, :, :1].repeat(1, 1, loop_extra_prefix_latents, 1, 1)
+                                    first_pose = pose_input_slice[:, :, :1].expand(-1, -1, loop_extra_prefix_latents if pose_input_slice.size(2) else 0, -1, -1)
                                     pose_input_slice = torch.cat([first_pose, pose_input_slice], dim=2)
                                     del first_pose
                                 if face_images_in is not None:
-                                    first_face = face_images_in[:, :, :1].repeat(1, 1, loop_extra_prefix_latents * 4, 1, 1)
+                                    first_face = face_images_in[:, :, :1].expand(-1, -1, loop_extra_prefix_latents * 4 if face_images_in.size(2) else 0, -1, -1)
                                     face_images_in = torch.cat([first_face, face_images_in], dim=2)
                                     del first_face
                             # ========================================================================================
 
                             if samples is not None:
                                 input_samples = samples["samples"]
+                                noise_mask = samples.get("noise_mask", None)
                                 if input_samples is not None:
                                     input_samples = input_samples.squeeze(0).to(noise)
                                     # Check if we have enough frames in input_samples
@@ -5210,7 +5319,6 @@ class WanVideoSampler:
                                         noise = input_samples
 
                                 # diff diff prep
-                                noise_mask = samples.get("noise_mask", None)
                                 if noise_mask is not None:
                                     if len(noise_mask.shape) == 4:
                                         noise_mask = noise_mask.squeeze(1)
@@ -5223,11 +5331,11 @@ class WanVideoSampler:
                                         size=(noise.shape[1], noise.shape[2], noise.shape[3]),
                                         mode='trilinear',
                                         align_corners=False
-                                    ).repeat(1, noise.shape[0], 1, 1, 1)
+                                    )
 
                                     thresholds = torch.arange(len(timesteps), dtype=original_image.dtype) / len(timesteps)
                                     thresholds = thresholds.reshape(-1, 1, 1, 1, 1).to(device)
-                                    noise_mask = noise_mask.repeat(len(timesteps), 1, 1, 1, 1).to(device=device, dtype=thresholds.dtype)
+                                    noise_mask = noise_mask.to(device=device, dtype=thresholds.dtype)
                                     masks = (1.0 - noise_mask) > thresholds
 
                             if isinstance(scheduler, dict):
@@ -5263,6 +5371,7 @@ class WanVideoSampler:
                                 if render_latent.shape[2] < noise.shape[1]:
                                     render_latent = torch.nn.functional.interpolate(render_latent, size=(noise.shape[1], noise.shape[2], noise.shape[3]), mode='trilinear', align_corners=False)
                                 uni3c_data_input = {"render_latent": render_latent}
+                                del render_latent
                                 for k in uni3c_data:
                                     if k != "render_latent":
                                         uni3c_data_input[k] = uni3c_data[k]
@@ -5307,7 +5416,7 @@ class WanVideoSampler:
                                         latent = image_latent * mask + latent * (1.0 - mask)
 
                             face_windows.clear()
-                            del noise, face_images_in, pose_input_slice
+                            del noise, face_images_in, pose_input_slice, image_cond_in, uni3c_data_input
                             if offload:
                                 offload_transformer(transformer, remove_lora=False)
                                 offloaded = True

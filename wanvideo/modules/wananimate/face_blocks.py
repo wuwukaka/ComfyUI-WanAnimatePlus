@@ -60,7 +60,7 @@ class FaceEncoder(nn.Module):
         x = self.act(x)
         x = self.out_proj(x)
         x = rearrange(x, "(b n) t c -> b t n c", b=b)
-        padding = self.padding_tokens.repeat(b, x.shape[1], 1, 1)
+        padding = self.padding_tokens.expand(b, x.shape[1], -1, -1)
 
         return torch.cat([x, padding], dim=-2)
 

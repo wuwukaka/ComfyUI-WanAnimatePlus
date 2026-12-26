@@ -21,7 +21,6 @@ import torch.nn.functional as F
 from einops import repeat, rearrange
 from ...enhance_a_video.enhance import get_feta_scores
 import time
-from contextlib import nullcontext
 
 try:
     from ..radial_attention.attn_mask import RadialSpargeSageAttn, RadialSpargeSageAttnDense, MaskMap
@@ -37,7 +36,7 @@ from ...utils import log, get_module_memory_mb
 from ...cache_methods.cache_methods import TeaCacheState, MagCacheState, EasyCacheState, relative_l1_distance
 from ...multitalk.multitalk import get_attn_map_with_target
 from ...echoshot.echoshot import rope_apply_z, rope_apply_c, rope_apply_echoshot
-from ...custom_linear import update_lora_step
+from ...custom_linear import CustomLinear, update_lora_step
 
 from ...MTV.mtv import apply_rotary_emb
 from comfy.ldm.flux.math import apply_rope1 as apply_rope_comfy1
@@ -52,13 +51,100 @@ def _is_directml_enabled():
         return bool(directml_check())
     return bool(getattr(mm, "directml_enabled", False))
 
-def _has_forward_hooks(module):
+def _has_forward_hooks(module, *, recurse=True):
     hooks = torch.nn.modules.module
     return bool(
         getattr(hooks, "_global_forward_pre_hooks", None)
         or getattr(hooks, "_global_forward_hooks", None)
-        or any(m._forward_hooks or m._forward_pre_hooks for m in module.modules())
+        or module._forward_hooks or module._forward_pre_hooks
+        # The model tree can be large. Avoid a second set of all visited modules.
+        or (recurse and any(m._forward_hooks or m._forward_pre_hooks
+                            for _, m in module.named_modules(remove_duplicate=False)))
     )
+
+
+def _uni3c_active(data, percent, step):
+    return data is not None and (
+        data["start"] <= percent <= data["end"]
+        or (data["end"] > 0 and step == 0 and percent >= data["start"])
+    )
+
+
+def _private_uni3c_states(controlnet, states):
+    if type(states) is not list or torch.compiler.is_compiling() or not torch.is_inference_mode_enabled():
+        return False
+    if type(controlnet).__name__ != "WanControlNet":
+        return False
+    from ...uni3c.controlnet import WanControlNet
+    return type(controlnet) is WanControlNet and "forward" not in vars(controlnet) and not _has_forward_hooks(controlnet)
+
+
+def _plain_linear(layer):
+    if "forward" in vars(layer):
+        return False
+    return type(layer) is nn.Linear or (
+        type(layer) is CustomLinear and not layer.is_gguf and getattr(layer, "_comfy_quant_format", None) is None
+        and getattr(layer._linear_forward_impl, "__func__", None) in (
+            CustomLinear._linear_forward_direct, CustomLinear._linear_forward_custom_op
+        )
+    )
+
+
+def _plain_block_swap(model):
+    return (
+        not torch.compiler.is_compiling() and torch.is_inference_mode_enabled()
+        and getattr(model.main_device, "type", None) == "cuda"
+        and getattr(model.offload_device, "type", None) == "cpu"
+        and not torch.cuda.is_current_stream_capturing()
+        and type(model) is WanModel and "forward" not in vars(model)
+        and all(type(getattr(block, "_orig_mod", block)) is WanAttentionBlock for block in model.blocks)
+        and not _has_forward_hooks(model)
+    )
+
+
+def _scaled_fp8_layer(layer):
+    return (type(layer) is CustomLinear and layer.scale_weight is not None
+            and layer.weight.dtype in (torch.float8_e4m3fn, torch.float8_e5m2))
+
+
+def _verified_swap_source(blocks, start, source):
+    # Validate the whole swap range before prefetch changes any parameter's device.
+    # The loader owns these CPU tensors for the entire call, including async H2D copies.
+    if source is None:
+        return None
+    found = False
+    for i in range(max(0, start), len(blocks)):
+        block = blocks[i]
+        if type(block) is not WanAttentionBlock or "forward" in vars(block):
+            return None
+        for layer in block.modules():
+            if not _scaled_fp8_layer(layer):
+                continue
+            weight = layer.weight
+            prefix = getattr(layer, "_wan_layer_prefix", None)
+            if not (prefix and prefix.startswith(f"blocks.{i}.") and _plain_linear(layer) and "_apply" not in vars(layer)):
+                return None
+            src = source.get(prefix + "weight")
+            if not (type(src) is torch.Tensor and type(weight) is nn.Parameter
+                    and not src.requires_grad and not weight.requires_grad and weight.grad is None
+                    and src.device.type == weight.device.type == "cpu" and src.dtype == weight.dtype
+                    and src.ndim == 2 and src.numel() and src.shape == weight.shape
+                    and src.is_contiguous() and src.stride() == weight.stride()
+                    and src.storage_offset() == weight.storage_offset() and src.data_ptr() == weight.data_ptr()):
+                return None
+            found = True
+    return source if found else None
+
+
+def _offload_block(block, device, non_blocking, source):
+    if source is not None:
+        # Only immutable base weights can return to the original storage. Let .to()
+        # move mutable LoRA buffers, biases, norms and all other parameters as usual.
+        for layer in block.modules():
+            if _scaled_fp8_layer(layer):
+                src = source[layer._wan_layer_prefix + "weight"]
+                layer._apply(lambda t, owner=layer, cpu=src: cpu if t is owner.weight else t, recurse=False)
+    block.to(device, non_blocking=non_blocking)
 
 
 def _module_first_device(module):
@@ -507,6 +593,7 @@ class WanSelfAttention(nn.Module):
 
                 freqs_chunk = freqs[:, start_idx:start_idx + chunk_size] if freqs.shape[1] > 1 else freqs
                 out[:, start_idx:start_idx + chunk_size] = apply_rope_comfy1(chunk, freqs_chunk)
+                del chunk
 
             return out
         else:
@@ -747,6 +834,7 @@ class WanT2VCrossAttention(WanSelfAttention):
                 k = rope_apply_c(k, cross_freqs, inner_c).to(q)
 
             x = attention(q, k, v, attention_mode=self.attention_mode, heads=self.num_heads).flatten(2)
+            del k, v
 
         if lynx_x_ip is not None and self.ip_adapter is not None and ip_scale !=0:
             lynx_x_ip = self.ip_adapter(self, q, lynx_x_ip)
@@ -796,6 +884,8 @@ class WanT2VCrossAttention(WanSelfAttention):
 
             x = x.add(target_x)
 
+        if nag_context is None:
+            del q
         if is_longcat and longcat_num_cond_latents > 0:
             return torch.cat([torch.zeros((b, num_cond_latents_thw, x.shape[-1]), dtype=x.dtype, device=x.device), self.o(x)], dim=1).contiguous()
 
@@ -1061,6 +1151,27 @@ class WanAttentionBlock(nn.Module):
         else:
             return torch.addcmul(shift_msa, norm_x, 1 + scale_msa)
 
+    def _norm_modulate(self, norm, x, shift, scale, reuse):
+        # LayerNorm creates a fresh result. Keep shift as the first operand of addcmul.
+        value = norm(x.to(shift.dtype))
+        if (reuse and type(value) is torch.Tensor and value.is_contiguous()
+                and type(shift) is torch.Tensor and type(scale) is torch.Tensor
+                and value.dtype == shift.dtype == scale.dtype and value.device == shift.device == scale.device
+                and shift.shape == scale.shape == (value.size(0), 1, value.size(2))):
+            return torch.addcmul(shift, value, 1 + scale, out=value)
+        return torch.addcmul(shift, value, 1 + scale)
+
+    def _gate_ffn(self, x, value, gate, reuse):
+        # The residual x may still be referenced by the caller. Only overwrite the FFN result.
+        if (reuse and type(value) is torch.Tensor and type(gate) is torch.Tensor
+                and value.is_contiguous() and x.is_contiguous() and value.shape == x.shape
+                and gate.shape == (x.size(0), 1, x.size(2)) and value.device == x.device == gate.device
+                and (x.dtype == value.dtype == gate.dtype or (
+                    x.dtype in (torch.float16, torch.bfloat16) and value.dtype == gate.dtype == torch.float32
+                ))):
+            return torch.addcmul(x, value, gate, out=value)
+        return x.addcmul(value, gate)
+
     def ffn_chunked(self, mod_x, num_chunks=4, *, reuse_input=False):
         seq_len = mod_x.shape[1]
         if seq_len <= 8192 or num_chunks <= 1:
@@ -1112,7 +1223,7 @@ class WanAttentionBlock(nn.Module):
         longcat_num_cond_latents=0, longcat_avatar_options=None, #longcat image cond amount
         x_onetoall_ref=None, onetoall_freqs=None, onetoall_ref=None, onetoall_ref_scale=1.0, #one-to-all
         e_tr=None, tr_num=0, tr_start=0, #token replacement
-        attention_mode_override=None, frame_tokens=None, transformer_options={}, scail2_grid=None
+        attention_mode_override=None, frame_tokens=None, transformer_options={}, scail2_grid=None, reuse_temporaries=False
     ):
         r"""
         Args:
@@ -1126,6 +1237,18 @@ class WanAttentionBlock(nn.Module):
         B, N, C = x.shape
         T = num_latent_frames
         is_longcat = C == 4096
+        reuse_temporaries = (
+            (scail2_grid is not None or reuse_temporaries) and not torch.compiler.is_compiling()
+            and torch.is_inference_mode_enabled() and not torch.is_autocast_enabled()
+            and type(self) is WanAttentionBlock and type(x) is torch.Tensor and x.is_cuda
+            and not is_longcat and self.seg_idx is None and e_tr is None and len(e) != 2
+            and type(self.norm1) is WanLayerNorm and "forward" not in vars(self.norm1)
+            and type(self.norm2) is WanLayerNorm and "forward" not in vars(self.norm2)
+            and type(self.ffn) is nn.Sequential and "forward" not in vars(self.ffn)
+            and len(self.ffn) == 3 and _plain_linear(self.ffn[0]) and _plain_linear(self.ffn[2])
+            and type(self.ffn[1]) is nn.GELU and "forward" not in vars(self.ffn[1])
+            and not _has_forward_hooks(self)
+        )
 
         zero_timestep = len(e) == 2
         if zero_timestep: #s2v zero timestep
@@ -1155,6 +1278,8 @@ class WanAttentionBlock(nn.Module):
                 torch.addcmul(tr_shift_msa, norm_x[:, tr_start:tr_end], 1 + tr_scale_msa), # replace segment → t=0
                 torch.addcmul(shift_msa, norm_x[:, tr_end:], 1 + scale_msa)              # after replace → T
             ], dim=1).to(input_dtype)
+        elif reuse_temporaries:
+            input_x = self._norm_modulate(self.norm1, x, shift_msa, scale_msa, True).to(input_dtype)
         else:
             input_x = self.modulate(self.norm1(x.to(shift_msa.dtype)), shift_msa, scale_msa, seg_idx=self.seg_idx).to(input_dtype)
 
@@ -1414,7 +1539,7 @@ class WanAttentionBlock(nn.Module):
                 if nag_context is not None:
                     raise NotImplementedError("nag_context is not supported in split_cross_attn_ffn")
                 x = self.split_cross_attn_ffn(
-                    x, context, shift_mlp, scale_mlp, gate_mlp, clip_embed, grid_sizes, scail2_grid
+                    x, context, shift_mlp, scale_mlp, gate_mlp, clip_embed, grid_sizes, scail2_grid, reuse_temporaries
                 )
                 return x, x_ip, lynx_ref_feature, x_ovi
             else:
@@ -1450,8 +1575,8 @@ class WanAttentionBlock(nn.Module):
 
         # ffn
         if self.rope_func == "comfy_chunked" and not is_longcat and not use_token_replace and not zero_timestep:
-            mod_x = torch.addcmul(shift_mlp, self.norm2(x.to(shift_mlp.dtype)), 1 + scale_mlp)
-            x_ffn = self.ffn_chunked(mod_x, reuse_input=scail2_grid is not None)
+            mod_x = self._norm_modulate(self.norm2, x, shift_mlp, scale_mlp, reuse_temporaries)
+            x_ffn = self.ffn_chunked(mod_x, reuse_input=scail2_grid is not None or reuse_temporaries)
             del mod_x
         else:
             if zero_timestep:
@@ -1473,7 +1598,7 @@ class WanAttentionBlock(nn.Module):
                         torch.addcmul(shift_mlp, norm2_x[:, tr_end:], 1 + scale_mlp)
                     ], dim=1)
                 else:
-                    mod_x = torch.addcmul(shift_mlp, self.norm2(x.to(shift_mlp.dtype)), 1 + scale_mlp)
+                    mod_x = self._norm_modulate(self.norm2, x, shift_mlp, scale_mlp, reuse_temporaries)
 
                 del shift_mlp, scale_mlp
                 mod_x = mod_x.to(input_dtype)
@@ -1497,7 +1622,8 @@ class WanAttentionBlock(nn.Module):
                     x_ffn[:, tr_end:] * gate_mlp
                 ], dim=1).to(input_dtype)
             else:
-                x = x.addcmul(x_ffn.to(gate_mlp.dtype), gate_mlp).to(input_dtype)
+                x = self._gate_ffn(x, x_ffn.to(gate_mlp.dtype), gate_mlp, reuse_temporaries).to(input_dtype)
+                del x_ffn
         del gate_mlp
 
         if x_ip is not None: #stand-in
@@ -1508,7 +1634,7 @@ class WanAttentionBlock(nn.Module):
 
 
     def split_cross_attn_ffn(self, x, context, shift_mlp, scale_mlp, gate_mlp, clip_embed=None,
-                             grid_sizes=None, scail2_grid=None):
+                             grid_sizes=None, scail2_grid=None, reuse_temporaries=False):
         # Get number of prompts
         num_prompts = context.shape[0]
         num_clip_embeds = 0 if clip_embed is None else clip_embed.shape[0]
@@ -1566,12 +1692,18 @@ class WanAttentionBlock(nn.Module):
 
             # Add to combined result
             x_combined[:, segment_indices, :] = processed_segment
+            del processed_segment, x_segment
 
         # Continue with FFN
-        x = x + x_combined
-        mod_x = torch.addcmul(shift_mlp, self.norm2(x.to(shift_mlp.dtype)), 1 + scale_mlp)
+        if reuse_temporaries and x.is_contiguous() and type(x_combined) is torch.Tensor:
+            x = torch.add(x, x_combined, out=x_combined)
+        else:
+            x = x + x_combined
+        del x_combined
+        mod_x = self._norm_modulate(self.norm2, x, shift_mlp, scale_mlp, reuse_temporaries)
         y = self.ffn_chunked(mod_x, num_chunks=1)
-        return x.addcmul(y, gate_mlp)
+        del mod_x
+        return self._gate_ffn(x, y, gate_mlp, reuse_temporaries)
 
 class VaceWanAttentionBlock(WanAttentionBlock):
     def __init__(
@@ -2324,14 +2456,24 @@ class WanModel(torch.nn.Module):
         self.face_encoder.to(self.offload_device)
 
         B, L, H, C = motion_vec.shape
-        pad_face = torch.zeros(B, int(num_anchor_latents), H, C, device=motion_vec.device, dtype=motion_vec.dtype)
+        pad_face = motion_vec.new_zeros((1, int(num_anchor_latents), 1, 1)).expand(B, -1, H, C)
         return torch.cat([pad_face, motion_vec], dim=1)
 
 
     def wananimate_forward(self, block, x, motion_vec, strength=1.0, motion_masks=None):
-            adapter_args = [x, motion_vec, motion_masks]
-            residual_out = block.fuser_block(*adapter_args)
-            return x.add(residual_out, alpha=strength)
+        fuser = block.fuser_block
+        reuse = False
+        if (not torch.compiler.is_compiling() and torch.is_inference_mode_enabled()
+                and not torch.is_autocast_enabled() and type(block) is WanAttentionBlock
+                and motion_masks is None and type(x) is torch.Tensor and x.is_cuda and x.is_contiguous()):
+            from .wananimate.face_blocks import FaceBlock
+            reuse = (type(fuser) is FaceBlock and "forward" not in vars(fuser)
+                     and _plain_linear(fuser.linear2) and not _has_forward_hooks(fuser))
+        residual_out = fuser(x, motion_vec, motion_masks)
+        if (reuse and type(residual_out) is torch.Tensor and residual_out.is_contiguous()
+                and x.shape == residual_out.shape and x.dtype == residual_out.dtype and x.device == residual_out.device):
+            return torch.add(x, residual_out, alpha=strength, out=residual_out)
+        return x.add(residual_out, alpha=strength)
 
 
     def rope_encode_comfy(self, t, h, w, freq_offset=0, t_start=0, ref_frame_shape=None, pose_frame_shape=None,
@@ -2600,6 +2742,8 @@ class WanModel(torch.nn.Module):
             List[Tensor]:
                 List of denoised video tensors with original input shapes [C_out, F, H / 8, W / 8]
         """
+        reuse_prefetch = kwargs.get("reuse_prefetch", False)
+        swap_source = kwargs.get("swap_source")
         # Fast SCAIL-2 path: local SCAIL-2 CFG workflow without unrelated control branches.
         if kwargs.get("simple_scail2", False):
             return self._forward_scail2_fast(
@@ -2614,7 +2758,8 @@ class WanModel(torch.nn.Module):
                 transformer_options=transformer_options,
                 ntk_alphas=ntk_alphas,
                 context_window_start=kwargs.get("context_window_start", 0),
-                reuse_prefetch=kwargs.get("scail2_reuse_prefetch", False),
+                reuse_prefetch=reuse_prefetch, swap_source=swap_source,
+                paired_lora_step=kwargs.get("paired_lora_step", False),
             )
 
         # Fast T2V path: bypass all extra checks for simple text-to-video inference
@@ -2762,14 +2907,16 @@ class WanModel(torch.nn.Module):
                 suffix_frames += scail_ref_frames
 
         #uni3c controlnet
-        if uni3c_data is not None:
+        use_uni3c = _uni3c_active(uni3c_data, current_step_percentage, current_step)
+        if use_uni3c:
             render_latent = uni3c_data["render_latent"].to(self.base_dtype)
-            hidden_states = x[0].unsqueeze(0).clone().float()
+            hidden_states = x[0].unsqueeze(0).float()
             if hidden_states.shape[1] == 16: #T2V work around
                 hidden_states = torch.cat([hidden_states, torch.zeros_like(hidden_states[:, :4])], dim=1)
             if hidden_states.shape[2] != render_latent.shape[2]: # temporal resample
                 render_latent = nn.functional.interpolate(render_latent, size=(hidden_states.shape[2], hidden_states.shape[3], hidden_states.shape[4]), mode='trilinear', align_corners=False)
             render_latent = torch.cat([hidden_states[:, :20], render_latent], dim=1)
+            del hidden_states
 
         # SteadyDancer
         if sdancer_enabled:
@@ -2855,8 +3002,13 @@ class WanModel(torch.nn.Module):
             seq_len = torch.tensor([u.flatten(2).transpose(1, 2).size(1) for u in x], dtype=torch.int32).max() # update seq len
 
         # grid sizes and seq len
-        grid_sizes = torch.stack([torch.tensor(u.shape[2:], device=device, dtype=torch.long) for u in x])
-        original_grid_sizes = grid_sizes.clone()
+        if (self.pose_patch_embedding is not None or scail_input is not None) and not torch.compiler.is_compiling():
+            # Only unpatchify needs the original grid after subsequent reference edits.
+            original_grid_sizes = [tuple(u.shape[2:]) for u in x]
+            grid_sizes = torch.tensor(original_grid_sizes, device=device, dtype=torch.long)
+        else:
+            grid_sizes = torch.stack([torch.tensor(u.shape[2:], device=device, dtype=torch.long) for u in x])
+            original_grid_sizes = grid_sizes.clone()
         f, h, w = x[0].shape[2:]
         x = [u.flatten(2).transpose(1, 2) for u in x]
         self.original_seq_len = x[0].shape[1]
@@ -3510,30 +3662,39 @@ class WanModel(torch.nn.Module):
 
             #uni3c controlnet
             uni3c_controlnet_states = None
-            if uni3c_data is not None:
-                if (uni3c_data["start"] <= current_step_percentage <= uni3c_data["end"]) or \
-                            (uni3c_data["end"] > 0 and current_step == 0 and current_step_percentage >= uni3c_data["start"]):
-                    if uni3c_data["offload"] or self.uni3c_controlnet.device != self.main_device:
-                        self.uni3c_controlnet.to(self.main_device)
-                    with torch.autocast(device_type=mm.get_autocast_device(device), dtype=self.base_dtype, enabled=self.uni3c_controlnet.quantized):
-                        uni3c_controlnet_states = self.uni3c_controlnet(
-                            render_latent=render_latent.to(self.main_device, self.uni3c_controlnet.dtype),
-                            render_mask=uni3c_data["render_mask"],
-                            camera_embedding=uni3c_data["camera_embedding"],
-                            temb=e.to(self.main_device),
-                            out_device=self.offload_device if uni3c_data["offload"] else device)
-                    if uni3c_data["offload"]:
-                        self.uni3c_controlnet.to(self.offload_device)
+            if use_uni3c:
+                if uni3c_data["offload"] or self.uni3c_controlnet.device != self.main_device:
+                    self.uni3c_controlnet.to(self.main_device)
+                with torch.autocast(device_type=mm.get_autocast_device(device), dtype=self.base_dtype, enabled=self.uni3c_controlnet.quantized):
+                    uni3c_controlnet_states = self.uni3c_controlnet(
+                        render_latent=render_latent.to(self.main_device, self.uni3c_controlnet.dtype),
+                        render_mask=uni3c_data["render_mask"],
+                        camera_embedding=uni3c_data["camera_embedding"],
+                        temb=e.to(self.main_device),
+                        out_device=self.offload_device if uni3c_data["offload"] else device)
+                del render_latent
+                if uni3c_data["offload"]:
+                    self.uni3c_controlnet.to(self.offload_device)
+            release_uni3c = use_uni3c and _private_uni3c_states(self.uni3c_controlnet, uni3c_controlnet_states)
 
             # Asynchronous block offloading with CUDA streams and events
-            if torch.cuda.is_available():
-                cuda_stream = None #torch.cuda.Stream(device=device, priority=0) # todo causes issues on some systems
-                events = [torch.cuda.Event() for _ in self.blocks]
-                swap_start_idx = len(self.blocks) - self.blocks_to_swap if self.blocks_to_swap > 0 else len(self.blocks)
-            else:
-                cuda_stream = None
-                events = None
-                swap_start_idx = len(self.blocks)
+            swap_start_idx = len(self.blocks)
+            if torch.cuda.is_available() and self.blocks_to_swap > 0:
+                swap_start_idx -= self.blocks_to_swap
+            prefetch = self.prefetch_blocks > 0 and swap_start_idx < len(self.blocks)
+            reuse_prefetch = (reuse_prefetch and self.pose_patch_embedding is not None
+                              and (prefetch or swap_source is not None) and _plain_block_swap(self))
+            swap_source = _verified_swap_source(self.blocks, swap_start_idx, swap_source) if reuse_prefetch else None
+            events = [torch.cuda.Event() for _ in self.blocks] if prefetch else None
+            # For a verified, synchronous swap, leave skipped blocks on their original CPU storage.
+            skip_load = ()
+            if (swap_source is not None and not self.use_non_blocking and is_uncond
+                    and type(self.slg_blocks) in (list, tuple, range, set)
+                    and self.slg_start_percent <= current_step_percentage <= self.slg_end_percent):
+                skip_load = self.slg_blocks
+            if self.pose_patch_embedding is not None and not torch.compiler.is_compiling() and all(
+                    type(block) is WanAttentionBlock for block in self.blocks):
+                kwargs["reuse_temporaries"] = True
 
             # lynx ref
             if lynx_ref_buffer is None and lynx_ref_feature_extractor:
@@ -3564,23 +3725,23 @@ class WanModel(torch.nn.Module):
                 if flashvsr_LQ_latent is not None and b < len(flashvsr_LQ_latent):
                     x += flashvsr_LQ_latent[b].to(x) * flashvsr_strength
                 # Prefetch blocks if enabled
-                if self.prefetch_blocks > 0:
-                    for prefetch_offset in range(1, self.prefetch_blocks + 1):
-                        prefetch_idx = b + prefetch_offset
-                        if prefetch_idx < len(self.blocks) and self.blocks_to_swap > 0 and prefetch_idx >= swap_start_idx:
-                            context_mgr = torch.cuda.stream(cuda_stream) if torch.cuda.is_available() else nullcontext()
-                            with context_mgr:
-                                self.blocks[prefetch_idx].to(self.main_device, non_blocking=self.use_non_blocking)
-                                if events is not None:
-                                    events[prefetch_idx].record(cuda_stream)
+                if prefetch:
+                    for prefetch_idx in range(max(b + 1, swap_start_idx), min(b + 1 + self.prefetch_blocks, len(self.blocks))):
+                        if prefetch_idx in skip_load:
+                            continue
+                        if not reuse_prefetch or b == max(0, prefetch_idx - self.prefetch_blocks):
+                            self.blocks[prefetch_idx].to(self.main_device, non_blocking=self.use_non_blocking)
+                        if not reuse_prefetch or prefetch_idx == b + 1:
+                            events[prefetch_idx].record()
                 if self.block_swap_debug:
                     transfer_start = time.perf_counter()
                 # Wait for block to be ready
-                if b >= swap_start_idx and self.blocks_to_swap > 0:
+                if b >= swap_start_idx and self.blocks_to_swap > 0 and b not in skip_load:
                     if self.prefetch_blocks > 0 and events is not None:
                         if not events[b].query():
                             events[b].synchronize()
-                    block.to(self.main_device)
+                    if not reuse_prefetch or not prefetch or b == 0:
+                        block.to(self.main_device)
                 if self.block_swap_debug:
                     transfer_end = time.perf_counter()
                     transfer_time = transfer_end - transfer_start
@@ -3589,6 +3750,8 @@ class WanModel(torch.nn.Module):
                 if self.slg_blocks is not None:
                     if b in self.slg_blocks and is_uncond:
                         if self.slg_start_percent <= current_step_percentage <= self.slg_end_percent:
+                            if release_uni3c and b < len(uni3c_controlnet_states):
+                                uni3c_controlnet_states[b] = None
                             continue
 
                 x_onetoall_ref = None
@@ -3622,7 +3785,7 @@ class WanModel(torch.nn.Module):
                     compute_time = compute_end - compute_start
                     to_cpu_transfer_start = time.perf_counter()
                 if b >= swap_start_idx and self.blocks_to_swap > 0:
-                    block.to(self.offload_device, non_blocking=self.use_non_blocking)
+                    _offload_block(block, self.offload_device, self.use_non_blocking, swap_source)
                 if self.block_swap_debug:
                     to_cpu_transfer_end = time.perf_counter()
                     to_cpu_transfer_time = to_cpu_transfer_end - to_cpu_transfer_start
@@ -3635,6 +3798,8 @@ class WanModel(torch.nn.Module):
                 #uni3c controlnet
                 if uni3c_controlnet_states is not None and b < len(uni3c_controlnet_states):
                     x[:, :self.original_seq_len] += uni3c_controlnet_states[b].to(x) * uni3c_data["controlnet_weight"]
+                    if release_uni3c:
+                        uni3c_controlnet_states[b] = None
                 #controlnet
                 if (controlnet is not None) and (b % controlnet["controlnet_stride"] == 0) and (b // controlnet["controlnet_stride"] < len(controlnet["controlnet_states"])):
                     x[:, :self.original_seq_len] += controlnet["controlnet_states"][b // controlnet["controlnet_stride"]].to(x) * controlnet["controlnet_weight"]
@@ -3737,12 +3902,13 @@ class WanModel(torch.nn.Module):
     def _forward_scail2_fast(self, x, t, context, seq_len, freqs, scail_input,
                              is_uncond=False, current_step_percentage=0.0, current_step=0, last_step=False,
                              clip_fea=None, control_lora_enabled=False, uni3c_data=None, transformer_options={},
-                             ntk_alphas=None, context_window_start=0, reuse_prefetch=False):
+                             ntk_alphas=None, context_window_start=0, reuse_prefetch=False, swap_source=None,
+                             paired_lora_step=False):
         """Streamlined SCAIL-2 forward for the local CFG sampler path."""
         device = self.main_device
         ntk = ntk_alphas if ntk_alphas is not None else [1.0, 1.0, 1.0]
 
-        if self.lora_scheduling_enabled:
+        if self.lora_scheduling_enabled and not (paired_lora_step and is_uncond):
             update_lora_step(self, current_step)
 
         if freqs is not None and freqs.device != device:
@@ -3769,10 +3935,7 @@ class WanModel(torch.nn.Module):
                 prefix_frames += scail_ref_frames
                 suffix_frames += scail_ref_frames
 
-        use_uni3c = uni3c_data is not None and (
-            uni3c_data["start"] <= current_step_percentage <= uni3c_data["end"]
-            or (uni3c_data["end"] > 0 and current_step == 0 and current_step_percentage >= uni3c_data["start"])
-        )
+        use_uni3c = _uni3c_active(uni3c_data, current_step_percentage, current_step)
         if use_uni3c:
             render_latent = uni3c_data["render_latent"].to(device=device, dtype=self.base_dtype)
             hidden_states = x[0].unsqueeze(0).float()
@@ -3924,6 +4087,7 @@ class WanModel(torch.nn.Module):
                 _module_to_if_needed(self.text_embedding, device)
                 padded_context = torch.stack([torch.cat([u, u.new_zeros(self.text_len - u.size(0), u.size(1))]) for u in context]).to(text_embed_dtype)
                 cached_context = self.text_embedding(padded_context.to(device))
+                del padded_context
                 if len(text_cache) >= 4:
                     text_cache.clear()
                 text_cache[text_cache_key] = cached_context
@@ -3972,17 +4136,14 @@ class WanModel(torch.nn.Module):
             if uni3c_data["offload"]:
                 self.uni3c_controlnet.to(self.offload_device)
 
+        release_uni3c = use_uni3c and _private_uni3c_states(self.uni3c_controlnet, uni3c_controlnet_states)
         swap_start_idx = len(self.blocks)
         if torch.cuda.is_available() and self.blocks_to_swap > 0:
             swap_start_idx -= self.blocks_to_swap
         prefetch = self.prefetch_blocks > 0 and swap_start_idx < len(self.blocks)
         prefetch_events = {}
-        reuse_prefetch = (
-            prefetch and reuse_prefetch and not torch.compiler.is_compiling() and torch.is_inference_mode_enabled()
-            and getattr(device, "type", None) == "cuda" and getattr(self.offload_device, "type", None) == "cpu"
-            and all(type(getattr(block, "_orig_mod", block)) is WanAttentionBlock for block in self.blocks)
-            and not _has_forward_hooks(self.blocks)
-        )
+        reuse_prefetch = reuse_prefetch and (prefetch or swap_source is not None) and _plain_block_swap(self)
+        swap_source = _verified_swap_source(self.blocks, swap_start_idx, swap_source) if reuse_prefetch else None
 
         attn_override_blocks = attention_mode = None
         attention_mode_override_active = False
@@ -4031,7 +4192,7 @@ class WanModel(torch.nn.Module):
                 compute_time = compute_end - compute_start
                 to_cpu_transfer_start = time.perf_counter()
             if b >= swap_start_idx and self.blocks_to_swap > 0:
-                block.to(self.offload_device, non_blocking=self.use_non_blocking)
+                _offload_block(block, self.offload_device, self.use_non_blocking, swap_source)
             if self.block_swap_debug:
                 to_cpu_transfer_end = time.perf_counter()
                 to_cpu_transfer_time = to_cpu_transfer_end - to_cpu_transfer_start
@@ -4039,6 +4200,8 @@ class WanModel(torch.nn.Module):
 
             if uni3c_controlnet_states is not None and b < len(uni3c_controlnet_states):
                 x[:, :self.original_seq_len] += uni3c_controlnet_states[b].to(x) * uni3c_data["controlnet_weight"]
+                if release_uni3c:
+                    uni3c_controlnet_states[b] = None
 
         x = x[:, :self.original_seq_len]
         x = self.head(x, e_raw.to(device), temp_length=F)

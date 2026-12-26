@@ -677,10 +677,15 @@ class CustomLinear(nn.Linear):
             )
         return weight
 
-    def _align_scale_weight_to_weight(self, weight, *, broadcast_rows=False):
+    def _align_scale_weight_to_weight(self, weight, *, broadcast_groups=False):
         sw = self.scale_weight.to(weight.device, weight.dtype)
-        if broadcast_rows and sw.ndim == 2 and sw.shape[1] == 1 and sw.shape[0] in (1, weight.shape[0]):
-            return sw
+        if broadcast_groups:
+            # Preserve the original precedence of per-output scales over input groups.
+            if sw.ndim == 1 and sw.numel() == weight.shape[0] and sw.numel() != weight.shape[1]:
+                return sw.unsqueeze(-1)
+            if (sw.ndim in (1, 2) and (sw.ndim == 1 or sw.shape[0] in (1, weight.shape[0]))
+                    and 0 < sw.shape[-1] <= weight.shape[1] and weight.shape[1] % sw.shape[-1] == 0):
+                return sw
 
         # Block-wise scales may be stored in compressed form. Expand only
         # along the input-feature axis so the scale stays attached to weight.
@@ -801,9 +806,14 @@ class CustomLinear(nn.Linear):
                 and weight.dtype in (torch.float16, torch.bfloat16, torch.float32)
                 and weight.is_contiguous() and type(self.scale_weight) is torch.Tensor
             )
-            sw = self._align_scale_weight_to_weight(weight, broadcast_rows=private_weight)
+            sw = self._align_scale_weight_to_weight(weight, broadcast_groups=private_weight)
             try:
-                if (private_weight and sw.ndim <= 2
+                if (private_weight and sw.ndim in (1, 2) and 1 < sw.shape[-1] < weight.shape[1]
+                        and weight.shape[1] % sw.shape[-1] == 0
+                        and (sw.ndim == 1 or sw.shape[0] in (1, weight.shape[0]))):
+                    # Each scale covers a consecutive group on the input axis, as in repeat_interleave.
+                    weight.unflatten(1, (sw.shape[-1], weight.shape[1] // sw.shape[-1])).mul_(sw.unsqueeze(-1))
+                elif (private_weight and sw.ndim <= 2
                         and (sw.ndim < 1 or sw.shape[-1] in (1, weight.shape[1]))
                         and (sw.ndim < 2 or sw.shape[0] in (1, weight.shape[0]))):
                     weight.mul_(sw)
